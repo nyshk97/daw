@@ -159,11 +159,13 @@ set(DAW_CORE_SOURCES
     Source/audio/TrackSaturator.cpp
     Source/audio/UrlDownloader.cpp
     Source/shared/ClipDomains.cpp
+    Source/shared/ExternalReload.cpp
     Source/shared/GachaSession.cpp
     Source/shared/Log.cpp
     Source/shared/LoudnessMeter.cpp
     Source/shared/MidiImport.cpp
     Source/shared/MixMeasure.cpp
+    Source/shared/MixValues.cpp
     Source/shared/PitchCorrection.cpp
     Source/shared/PitchCurve.cpp
     Source/shared/PitchNotes.cpp

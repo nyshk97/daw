@@ -87,6 +87,15 @@ void RightPanel::setProject (Project* projectToUse)
     gacha.setProject (projectToUse);
 }
 
+void RightPanel::refreshMemoFromModel()
+{
+    if (project == nullptr || memoEditor.getText() == project->memo)
+        return;
+    bindingMemo = true;
+    memoEditor.setText (project->memo, juce::dontSendNotification);
+    bindingMemo = false;
+}
+
 void RightPanel::open (Mode newMode)
 {
     currentMode = newMode;

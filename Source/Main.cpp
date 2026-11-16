@@ -120,6 +120,8 @@ public:
     //                        GR表示・書き出し検証用）
     //   --bounce <path>      FileChooserを迂回して書き出しを開始する（ログ bounce.start）
     //   --snapshot <path>    表示完了後（2秒後）のUIをPNG保存して知らせる（ログ debug.snapshot）
+    //   --debug-action <ms>:<name>  起動から ms 後に操作する（複数可。undo / redo / save / edit / toast。
+    //                        外部変更の読み込みの確認用。ログ debug.action）
     void handleDebugLaunchArgs()
     {
         const auto args = getCommandLineParameterArray();
@@ -136,6 +138,7 @@ public:
         int pitchTrack = -1, pitchClip = -1; // --pitch-editor <track> <clip>
         juce::StringArray pitchActions;      // --pitch-action <name>（複数可。順に 1.2 秒間隔で実行）
         juce::File pitchSnapshotFile;        // --pitch-snapshot <path>
+        juce::StringArray debugActions;      // --debug-action <ms>:<name>
         for (int i = 0; i < args.size(); ++i)
         {
             if (args[i] == "--open" && i + 1 < args.size())
@@ -171,6 +174,8 @@ public:
                 pitchActions.add (args[i + 1]);
             else if (args[i] == "--pitch-snapshot" && i + 1 < args.size())
                 pitchSnapshotFile = juce::File (args[i + 1]);
+            else if (args[i] == "--debug-action" && i + 1 < args.size())
+                debugActions.add (args[i + 1]);
         }
 
         if (openDir.isDirectory())
@@ -268,6 +273,17 @@ public:
                     if (auto* component = mainWindow->currentMainComponent())
                         component->debugOpenPitchEditor (pitchTrack, pitchClip);
             });
+        for (const auto& spec : debugActions)
+        {
+            const int delayMs = spec.upToFirstOccurrenceOf (":", false, false).getIntValue();
+            const auto name = spec.fromFirstOccurrenceOf (":", false, false);
+            juce::Timer::callAfterDelay (delayMs, [this, name]
+            {
+                if (mainWindow != nullptr)
+                    if (auto* component = mainWindow->currentMainComponent())
+                        component->debugAction (name);
+            });
+        }
         for (int i = 0; i < pitchActions.size(); ++i)
             juce::Timer::callAfterDelay (1500 + 1200 * i, [this, action = pitchActions[i]]
             {

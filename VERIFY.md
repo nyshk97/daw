@@ -52,6 +52,9 @@ sleep 6 && tail -5 ~/Library/Logs/daw/"$(ls -t ~/Library/Logs/daw | head -1)"  #
   （2Hzバースト音・GRがポンピングして見える）が使える
 - `--snapshot <path>`: 表示完了後（2秒後）のUIをPNG保存（createComponentSnapshot。別Spaceでも
   ユーザーのフォーカスも奪わない。ログ `debug.snapshot ok=1` で裏取り）
+- `--debug-action <ms>:<操作>`: 起動から ms 後に操作する（複数可）。`undo` / `redo`（⌘Z / ⇧⌘Z）・`save`（⌘S）・
+  `edit`（選択トラックのフェーダーを動かす＝未保存の手作業）・`toast`（外部変更の保留のトーストを押す）。
+  ログ `debug.action name=… dirty=… pending=…`。使い方は「外部変更の読み込みの確認」
 
 - 起動するとプロジェクト選択画面が出る（`~/Music/daw/` のフォルダ一覧＋新規作成）
 - **2つ目のインスタンスは起動できない**（`moreThanOneInstanceAllowed() == false`）。`open -n` でも既存インスタンスが前面化されるだけなので、新旧バイナリの並行確認はできない（dev版とRelease版はbundle idが別なので同時起動は可能）。「起動したのにログへ `session.start` が増えない」ときはこれ
@@ -604,6 +607,27 @@ cmp /tmp/app-solo.wav /tmp/cli-solo.wav && echo bit-identical
 - ステムと返しの和がpreMasterと一致すること・追加の出力を書いてもmasterが1ビットも変わらないことはdaw_tests（`BounceRenderer extra outputs`）が見る
 
 **miniで初めてビルド・起動するとき**: ビルド後の署名（`codesign`）がキーチェーンの許可ダイアログで止まり、dev版は初回起動で「ダウンロード」フォルダへのアクセス許可で止まる。どちらも画面での操作が要る（Stationの会話ならdesktopの引き継ぎで頼む）。署名は「常に許可」にしておけば以後聞かれない。daw_testsとdaw_cliは署名しないので、この2つだけなら止まらない
+
+## 外部変更の読み込み（project.jsonを外から書き換える）の確認
+
+起動中のLaLaが、外から書き換えたproject.jsonを読み込み直し、⌘Z / ⇧⌘ZでAIの版と元の版を聴き比べられること。設計は[docs/plans/2026-11-16-1106-external-reload.md](docs/plans/2026-11-16-1106-external-reload.md)、AI向けの決まりとログの見方は[docs/project-format.md](docs/project-format.md)「LaLaを開いたまま書き換えるとき」。
+
+**判断ロジック**（読むか止めるか・ミキサー値の往復・前の版を取る順番・`kind`・ファイルの監視・GCの保護）はdaw_tests（`external reload: *` / `project toJsonText / digest` / `load reuse / minNextId / issues` / `external reload: WavGcGuard`）が見る。
+
+**アプリを通した確認**（dev版を裏で起動する。前に`~/Library/CloudStorage/Dropbox/dotfiles/.claude/references/mac-app-verification.md`を読む。約1分・音は出ない）:
+
+```sh
+scripts/seed-cli-fixtures.sh            # ~/Music/daw/0-0-cli-plain が要る
+python3 scripts/verify-external-reload.py /tmp/ext-shots   # PASS / FAIL を20項目出す。0-0-ext-test を毎回作り直す
+```
+
+- 中身は2つの筋書き。①⌘Z→保存で元の版・⇧⌘Z→保存でAIの版（音量・EQ・Reverb）、前の版にいるときの読み込み、手作業ありで保留→トーストで読み込み、AIが置いた未参照のWAVが保存で消えない、壊れたJSONは`invalid`、同じ中身は`same`、⌘Zでファイルと同じ中身に戻ると●が消える ②再生中にノートが変わる読み込み（`kind=structure`）、保留のトーストの撮影（`/tmp/ext-shots/ext-pending-toast.png`）、保留中の保存で確認ダイアログ→「外の変更を読み込む」
+- 操作はdev版の`--debug-action <ms>:<操作>`（undo / redo / save / edit / toast）で起こし、判定はアプリのログと保存されたproject.jsonで行う（合成キーはJUCEのアプリに届かない）。時刻の起点はログの`project.open`
+- ②のダイアログのボタンは System Events で押す（アクセシビリティの許可が要る）
+- **`project.open`がログに出ないまま止まったら、「ダウンロード」フォルダの許可ダイアログを疑う**（右パネルのファイルブラウザが`~/Downloads`を読むところでメインスレッドが止まる。`sample <pid>`で`AudioFileBrowserView::navigate`が見える）。許可しても、その回は`--debug-action`の予約が期限切れでまとめて走るので、終了させて流し直す（スクリプトは30秒で中止して`pkill`する）
+- 書き込み途中を読まないこと（前半を書いて0.2秒あけて残りを書く→`invalid`にならず1回だけ`reload`）は、スクリプトの`Run`を使って手で確かめた（2026-11-16。3回とも1回だけ）
+
+**人が聴く確認**: サイクルでhookを回しながら外からボーカルの音量・EQを書き換える→止まらずに切り替わり、⌘Z / ⇧⌘Zで途切れずに聴き比べられる。ボーカルをソロにして聴き比べてもソロが外れない
 
 ## Master Limiter・マスターメーター（LUFS/相関/TP）の確認
 

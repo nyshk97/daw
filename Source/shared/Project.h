@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -507,6 +508,38 @@ struct Track
     bool usesSampler() const { return type == TrackType::midi && instrument == InstrumentKind::sample; }
 };
 
+// Project::load のオプション（外部変更の読み込み用。Project::LoadReuse 等の別名で使う）
+// 読み込みで使い回すメモリ上の素材（外部変更の読み込み用）。渡したものはディスクから読まない。
+// WAV は「ファイル名が同じなら同じ中身」とみなす（既存の WAV は書き換えない決まり＝docs/project-format.md）
+struct ProjectLoadReuse
+{
+    std::map<juce::String, std::shared_ptr<juce::AudioBuffer<float>>> wavs; // クリップの fileName → 原音
+    struct Sample
+    {
+        std::shared_ptr<juce::AudioBuffer<float>> audio;
+        double sourceRate = 0.0;
+        std::vector<PeakRange> peaks;
+    };
+    std::map<juce::String, Sample> samples;                                   // sampleFile → サンプル音源
+    std::map<ContentDigest, std::shared_ptr<const PitchCurve>> curves;       // curveDigest → 解析カーブ
+};
+struct ProjectLoadOptions
+{
+    std::optional<juce::String> jsonText; // 指定時はファイルを読まず、この文字列を解釈する
+    const ProjectLoadReuse* reuse = nullptr;
+    juce::uint64 minNextId = 0;           // 採番をこの値以上から始める（undo 履歴にだけ残る id と重ねない）
+};
+// load がクリップ・サンプルを飛ばした件数（警告は warnings にも入る）。外部変更の読み込みは
+// 1件でもあれば「読めなかった」扱いにする（欠けた版を取り込まない）
+struct ProjectLoadIssues
+{
+    int missingWav = 0;    // クリップの WAV が読めない
+    int badRange = 0;      // クリップの参照範囲が不正
+    int missingSample = 0; // サンプル音源（instrument == sample）の WAV が読めない
+    bool any() const { return missingWav + badRange + missingSample > 0; }
+};
+
+
 class Project
 {
 public:
@@ -610,12 +643,34 @@ public:
     // keepSidecars: 同じく保持するピッチ解析サイドカーのファイル名（undo 履歴・クリップボード・開いている
     //   エディタのプレビューが乗っている世代）。project 自身が参照する世代は常に残す。
     //   それ以外の `clip-*.<digest>.pitch` と、WAV ごと消えたものを削除する
+    // writtenText != nullptr なら、書き込んだ project.json の文字列を返す（外部変更の監視の基準に使う）
     bool save (juce::String& error, const juce::StringArray& keepReferencedWavs = {},
-               const juce::StringArray& keepSidecars = {});
+               const juce::StringArray& keepSidecars = {}, juce::String* writtenText = nullptr);
+
+    // project.json の中身（save が書き込む JSON そのもの）。ディスクに触らない
+    juce::var toJsonVar() const;
+    juce::String toJsonText() const;
+
+    // 中身のダイジェスト（外部変更の読み込み判定・●の判定用。
+    // 設計: docs/plans/2026-11-16-1106-external-reload.md「項目ごとの扱い」）。
+    // どちらも version・nextId・sampleRate・cycle・トラックの solo を除く（solo / cycle は「今どう聴くか」の状態）
+    // - content: さらに memo も除く（読むか止めるかの判定用）
+    // - contentWithMemo: memo は入れる（●の判定用）
+    enum class DigestScope { content, contentWithMemo };
+    juce::int64 digest (DigestScope scope) const;
+
+    juce::uint64 peekNextId() const { return nextId; }
+    void raiseNextId (juce::uint64 atLeast) { nextId = juce::jmax (nextId, atLeast); }
+
+    using LoadReuse = ProjectLoadReuse;
+    using LoadOptions = ProjectLoadOptions;
+    using LoadIssues = ProjectLoadIssues;
 
     static std::unique_ptr<Project> load (const juce::File& dir,
                                           juce::StringArray& warnings,
-                                          juce::String& error);
+                                          juce::String& error,
+                                          const LoadOptions& options = {},
+                                          LoadIssues* issues = nullptr);
     static std::unique_ptr<Project> createNew (const juce::File& dir, juce::String& error);
 
     juce::File nextClipFile() const;       // clip-NNN.wav の空き連番

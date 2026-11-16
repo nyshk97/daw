@@ -67,6 +67,8 @@ void operator delete[] (void* p, std::size_t) noexcept { std::free (p); }
 #include "shared/Project.h"
 #include "shared/SynthBank.h"
 #include "shared/UndoStack.h"
+#include "shared/ExternalReload.h"
+#include "shared/MixValues.h"
 #include "shared/AudioFileTypes.h"
 #include "shared/MidiFileTypes.h"
 #include "shared/MidiImport.h"
@@ -16673,6 +16675,548 @@ void testHeadlessPrepareClipDomains()
 }
 } // namespace
 
+// ---- 外部変更の読み込み（docs/plans/2026-11-16-1106-external-reload.md）----
+
+namespace ExtTest
+{
+// クリップ1本（clip-001.wav）のオーディオトラック＋ノート1つのMIDIトラックを持つ保存済みプロジェクト
+std::unique_ptr<Project> makeProject (const juce::File& root)
+{
+    juce::String error;
+    auto project = Project::createNew (root.getChildFile ("proj"), error);
+    if (project == nullptr)
+        return nullptr;
+    project->sampleRate = 44100.0;
+    const auto wavFile = project->directory.getChildFile ("clip-001.wav");
+    writeTestWav (wavFile, 4410);
+    Clip clip;
+    clip.fileName = "clip-001.wav";
+    clip.audio = Project::loadWav (wavFile);
+    clip.lengthSamples = clip.audio != nullptr ? clip.audio->getNumSamples() : 0;
+    clip.id = project->allocateId();
+    project->tracks[0].clips.push_back (std::move (clip));
+
+    Track midi;
+    midi.id = project->allocateId();
+    midi.type = TrackType::midi;
+    midi.name = "Keys";
+    MidiRegion region;
+    region.id = project->allocateId();
+    MidiNote note;
+    note.id = project->allocateId();
+    region.notes.push_back (note);
+    midi.midiRegions.push_back (region);
+    project->tracks.push_back (std::move (midi));
+
+    project->tracks[0].params->gain.store (0.5f);
+    ClipDomains::reconcile (*project, project->sampleRate);
+    return project->save (error) ? std::move (project) : nullptr;
+}
+
+// project の JSON を edit で書き換えた文字列から読み込む（AI が project.json を書き換えた状況）
+std::unique_ptr<Project> loadEdited (const Project& project, const std::function<void (juce::DynamicObject&)>& edit,
+                                     Project::LoadIssues* issues = nullptr)
+{
+    auto root = juce::JSON::parse (project.toJsonText()); // 深いコピー（toJsonVar の共有を避ける）
+    edit (*root.getDynamicObject());
+    juce::StringArray warnings;
+    juce::String error;
+    Project::LoadOptions options;
+    options.jsonText = juce::JSON::toString (root);
+    auto reuse = ExternalReload::collectReuse (project);
+    options.reuse = &reuse;
+    options.minNextId = project.peekNextId();
+    auto loaded = Project::load (project.directory, warnings, error, options, issues);
+    if (loaded != nullptr)
+        ClipDomains::reconcile (*loaded, loaded->sampleRate);
+    return loaded;
+}
+
+juce::DynamicObject& trackObj (juce::DynamicObject& root, int index)
+{
+    return *(*root.getProperty ("tracks").getArray())[index].getDynamicObject();
+}
+} // namespace ExtTest
+
+void testProjectJsonTextAndDigests()
+{
+    beginTest ("project toJsonText / digest");
+    const auto dir = makeTempDir();
+    auto project = ExtTest::makeProject (dir);
+    expect (project != nullptr, "テスト用プロジェクトを作れること");
+    if (project == nullptr)
+        { dir.deleteRecursively(); return; }
+
+    juce::String error, written;
+    expect (project->save (error, {}, {}, &written), "保存できること");
+    const auto onDisk = project->directory.getChildFile ("project.json").loadFileAsString();
+    expect (written == onDisk, "save が返す文字列 = 書いた中身");
+    expect (project->toJsonText() == onDisk, "toJsonText() = save が書いた中身");
+
+    using DS = Project::DigestScope;
+    const auto content = project->digest (DS::content);
+    const auto withMemo = project->digest (DS::contentWithMemo);
+
+    project->tracks[0].params->solo.store (true);
+    project->cycleStartSixteenths = 0;
+    project->cycleEndSixteenths = 16;
+    project->cycleEnabled = true;
+    project->allocateId();
+    expect (project->digest (DS::content) == content, "solo・cycle・nextId では中身は変わらない");
+    expect (project->digest (DS::contentWithMemo) == withMemo, "solo・cycle では●用も変わらない");
+
+    project->memo = "memo for ai";
+    expect (project->digest (DS::content) == content, "memo では中身は変わらない");
+    expect (project->digest (DS::contentWithMemo) != withMemo, "memo で●用は変わる");
+
+    project->tracks[0].params->gain.store (0.4f);
+    expect (project->digest (DS::content) != content, "音量で中身が変わる");
+
+    // 読み込み → reconcile → ダイジェストが安定（何もしていないのに手作業ありにならない）
+    juce::StringArray warnings;
+    auto loaded = Project::load (project->directory, warnings, error);
+    expect (loaded != nullptr, "読み込めること");
+    if (loaded != nullptr)
+    {
+        ClipDomains::reconcile (*loaded, loaded->sampleRate);
+        const auto first = loaded->digest (DS::content);
+        ClipDomains::reconcile (*loaded, loaded->sampleRate);
+        expect (loaded->digest (DS::content) == first, "reconcile を繰り返してもダイジェストが変わらない");
+    }
+    dir.deleteRecursively();
+}
+
+void testLoadReuseAndIssues()
+{
+    beginTest ("load reuse / minNextId / issues");
+    const auto dir = makeTempDir();
+    auto project = ExtTest::makeProject (dir);
+    expect (project != nullptr, "テスト用プロジェクトを作れること");
+    if (project == nullptr)
+        { dir.deleteRecursively(); return; }
+
+    // サンプル音源（instr-001.wav）を MIDI トラックへ
+    const auto sampleFile = project->directory.getChildFile ("instr-001.wav");
+    writeTestWav (sampleFile, 2000);
+    auto& midi = project->tracks[1];
+    midi.instrument = InstrumentKind::sample;
+    midi.sampleFile = "instr-001.wav";
+    midi.sampleAudio = Project::loadWav (sampleFile, &midi.sampleSourceRate);
+    midi.samplePeakCache = buildFullPeakCache (*midi.sampleAudio);
+    juce::String error;
+    expect (project->save (error), "保存できること");
+
+    auto loaded = ExtTest::loadEdited (*project, [] (juce::DynamicObject&) {});
+    expect (loaded != nullptr, "使い回し付きで読めること");
+    if (loaded != nullptr)
+    {
+        expect (loaded->tracks[0].clips.size() == 1
+                    && loaded->tracks[0].clips[0].audio == project->tracks[0].clips[0].audio,
+                "クリップの原音はメモリのものを使い回す（同じポインタ）");
+        expect (loaded->tracks[1].sampleAudio == project->tracks[1].sampleAudio
+                    && loaded->tracks[1].hasSample(),
+                "サンプル音源も使い回す");
+        expect (loaded->peekNextId() >= project->peekNextId(), "採番は LaLa の nextId 以上から");
+    }
+    juce::StringArray warnings;
+    auto plain = Project::load (project->directory, warnings, error);
+    expect (plain != nullptr && plain->tracks[0].clips[0].audio != project->tracks[0].clips[0].audio,
+            "使い回しを渡さなければ読み直す（別のポインタ）");
+
+    // id 0 のトラック（AI が足した）は minNextId 以上で採番される
+    const auto before = project->peekNextId();
+    project->allocateId(); project->allocateId(); // undo 履歴にだけ残る id を模す
+    auto added = ExtTest::loadEdited (*project, [] (juce::DynamicObject& root)
+    {
+        auto copy = juce::JSON::parse (juce::JSON::toString ((*root.getProperty ("tracks").getArray())[0]));
+        copy.getDynamicObject()->setProperty ("id", 0);
+        copy.getDynamicObject()->setProperty ("clips", juce::Array<juce::var>());
+        root.getProperty ("tracks").getArray()->add (copy);
+    });
+    expect (added != nullptr && added->tracks.size() == 3 && added->tracks[2].id >= before + 2,
+            "id 0 のトラックは LaLa の nextId から採番");
+
+    // 欠けた WAV・範囲の不正は issues で分かる
+    Project::LoadIssues issues;
+    auto missing = ExtTest::loadEdited (*project, [] (juce::DynamicObject& root)
+    {
+        auto& clipObj = *(*ExtTest::trackObj (root, 0).getProperty ("clips").getArray())[0].getDynamicObject();
+        clipObj.setProperty ("file", "clip-999.wav");
+    }, &issues);
+    expect (missing != nullptr && issues.missingWav == 1 && issues.any(), "WAV が無い → missingWav");
+    expect (ExternalReload::invalidReason (missing != nullptr, issues, false) == "missing_wav", "理由は missing_wav");
+
+    auto badRange = ExtTest::loadEdited (*project, [] (juce::DynamicObject& root)
+    {
+        auto& clipObj = *(*ExtTest::trackObj (root, 0).getProperty ("clips").getArray())[0].getDynamicObject();
+        clipObj.setProperty ("offsetSamples", 999999);
+    }, &issues);
+    expect (badRange != nullptr && issues.badRange == 1 && issues.missingWav == 0, "範囲がWAVより外 → badRange");
+    expect (ExternalReload::invalidReason (badRange != nullptr, issues, false) == "bad_range", "理由は bad_range");
+
+    auto ok = ExtTest::loadEdited (*project, [] (juce::DynamicObject&) {}, &issues);
+    expect (ok != nullptr && ! issues.any(), "正常なら issues は空（前回の値を持ち越さない）");
+    dir.deleteRecursively();
+}
+
+void testExternalReloadMixRoundtrip()
+{
+    beginTest ("external reload: mix values A/B roundtrip");
+    const auto dir = makeTempDir();
+    auto project = ExtTest::makeProject (dir);
+    expect (project != nullptr, "テスト用プロジェクトを作れること");
+    if (project == nullptr)
+        { dir.deleteRecursively(); return; }
+
+    auto& p0 = *project->tracks[0].params;
+    p0.solo.store (true); // ボーカルをソロで聴き比べている
+    project->cycleStartSixteenths = 0;
+    project->cycleEndSixteenths = 64;
+    project->cycleEnabled = true;
+    project->memo = "base";
+    const auto paramsBefore = project->tracks[0].params;
+    const auto reverbSizeBefore = Reverb::load (project->busParams[0]->reverb).size;
+    const auto ceilingBefore = Limiter::load (project->masterParams->limiter).ceilingDb;
+
+    auto loaded = ExtTest::loadEdited (*project, [] (juce::DynamicObject& root)
+    {
+        auto& t = ExtTest::trackObj (root, 0);
+        t.setProperty ("volume", 0.3);
+        t.setProperty ("mute", true);
+        t.setProperty ("solo", false); // ファイルの solo は無視される
+        t.getProperty ("sends").getArray()->set (0, 0.6);
+        auto& band = *(*t.getProperty ("fx").getProperty ("eq", {}).getProperty ("bands", {}).getArray())[2].getDynamicObject();
+        band.setProperty ("gain", 3.0);
+        auto& bus = *(*root.getProperty ("buses").getArray())[0].getDynamicObject();
+        bus.getProperty ("reverb").getDynamicObject()->setProperty ("size", 0.9);
+        root.getProperty ("master").getProperty ("limiter", {}).getDynamicObject()->setProperty ("ceiling", -3.0);
+        root.getProperty ("cycle").getDynamicObject()->setProperty ("enabled", false);
+        root.setProperty ("memo", "file memo");
+    });
+    expect (loaded != nullptr, "AIの版を読めること");
+    if (loaded == nullptr)
+        { dir.deleteRecursively(); return; }
+
+    UndoStack undo;
+    const auto kind = ExternalReload::apply (*project, *loaded, undo, "base");
+    expect (kind == UndoStack::EditKind::clipValue, "値だけの変更は clipValue");
+    expect (project->tracks[0].params == paramsBefore, "同じ id のトラックは TrackParams を作り直さない");
+    expect (juce::approximatelyEqual (p0.gain.load(), 0.3f) && p0.mute.load()
+                && juce::approximatelyEqual (p0.sends[0].load(), 0.6f)
+                && juce::approximatelyEqual (Eq::load (p0.eqBands[2]).gainDb, 3.0f),
+            "AIの版: 音量・ミュート・センド・EQ");
+    expect (juce::approximatelyEqual (Reverb::load (project->busParams[0]->reverb).size, 0.9f)
+                && juce::approximatelyEqual (Limiter::load (project->masterParams->limiter).ceilingDb, -3.0f),
+            "AIの版: バスのReverb・MasterのLimiter");
+    expect (p0.solo.load() && project->cycleEnabled, "ソロ・サイクルは LaLa の値のまま");
+    expect (project->memo == "file memo", "LaLa でメモを変えていなければファイルのメモ");
+
+    UndoStack::EditKind k {};
+    expect (undo.undo (*project, k) && k == UndoStack::EditKind::clipValue, "⌘Zできる（種別は往復で同じ）");
+    expect (juce::approximatelyEqual (p0.gain.load(), 0.5f) && ! p0.mute.load()
+                && juce::approximatelyEqual (p0.sends[0].load(), 0.0f)
+                && juce::approximatelyEqual (Eq::load (p0.eqBands[2]).gainDb, 0.0f)
+                && juce::approximatelyEqual (Reverb::load (project->busParams[0]->reverb).size, reverbSizeBefore)
+                && juce::approximatelyEqual (Limiter::load (project->masterParams->limiter).ceilingDb, ceilingBefore),
+            "⌘Z: 元の版のミキサー値へ戻る");
+    expect (p0.solo.load() && project->cycleEnabled, "⌘Z: ソロ・サイクルは動かない");
+
+    expect (undo.redo (*project, k), "⇧⌘Zできる");
+    expect (juce::approximatelyEqual (p0.gain.load(), 0.3f)
+                && juce::approximatelyEqual (Limiter::load (project->masterParams->limiter).ceilingDb, -3.0f),
+            "⇧⌘Z: AIの版へ戻る");
+
+    // AIの版でフェーダーを動かしてから⌘Z → 元の版 / ⇧⌘Z → AIの版＋動かした値
+    p0.gain.store (0.9f);
+    expect (undo.undo (*project, k) && juce::approximatelyEqual (p0.gain.load(), 0.5f), "手で動かした後の⌘Zは元の版");
+    expect (undo.redo (*project, k) && juce::approximatelyEqual (p0.gain.load(), 0.9f),
+            "⇧⌘Zは⌘Zした時点の値（動かした値）");
+
+    // 通常の編集の undo はミキサー値に触らない（今の仕様のまま）
+    undo.begin (*project);
+    project->markers.clear();
+    p0.gain.store (0.7f);
+    expect (undo.undo (*project, k) && juce::approximatelyEqual (p0.gain.load(), 0.7f),
+            "通常の undo はミキサー値を戻さない");
+    expect (undo.redo (*project, k), "redo できる");
+
+    // 外部読み込みの後に通常の編集 → redo が消える
+    expect (undo.undo (*project, k) && undo.undo (*project, k), "外部読み込みの前まで戻せる");
+    undo.begin (*project);
+    expect (! undo.canRedo(), "通常の編集で redo は消える");
+    dir.deleteRecursively();
+}
+
+void testExternalReloadTracksAddRemove()
+{
+    beginTest ("external reload: tracks added / removed");
+    const auto dir = makeTempDir();
+    auto project = ExtTest::makeProject (dir);
+    expect (project != nullptr, "テスト用プロジェクトを作れること");
+    if (project == nullptr)
+        { dir.deleteRecursively(); return; }
+
+    const auto removedId = project->tracks[1].id;
+    const auto removedParams = project->tracks[1].params;
+    removedParams->gain.store (0.25f);
+
+    // AI が MIDI トラックを消し、新しいトラック（id 0）を足し、新しいトラックをソロにしたまま書いた
+    auto loaded = ExtTest::loadEdited (*project, [] (juce::DynamicObject& root)
+    {
+        auto* tracks = root.getProperty ("tracks").getArray();
+        auto copy = juce::JSON::parse (juce::JSON::toString ((*tracks)[0]));
+        copy.getDynamicObject()->setProperty ("id", 0);
+        copy.getDynamicObject()->setProperty ("volume", 0.6);
+        copy.getDynamicObject()->setProperty ("solo", true);
+        copy.getDynamicObject()->setProperty ("clips", juce::Array<juce::var>());
+        tracks->remove (1);
+        tracks->add (copy);
+    });
+    expect (loaded != nullptr, "AIの版を読めること");
+    if (loaded == nullptr)
+        { dir.deleteRecursively(); return; }
+
+    UndoStack undo;
+    const auto kind = ExternalReload::apply (*project, *loaded, undo, project->memo);
+    expect (kind == UndoStack::EditKind::structure, "トラック構成が変わったら structure");
+    expect (project->tracks.size() == 2 && project->tracks[1].id != removedId, "AIの版: 足したトラックがある");
+    const auto addedParams = project->tracks[1].params;
+    expect (! addedParams->solo.load(), "新しいトラックはソロを持ち込まない");
+
+    UndoStack::EditKind k {};
+    expect (undo.undo (*project, k), "⌘Zできる");
+    expect (project->tracks.size() == 2 && project->tracks[1].id == removedId
+                && project->tracks[1].params == removedParams
+                && juce::approximatelyEqual (removedParams->gain.load(), 0.25f),
+            "⌘Z: 消されたトラックが同じ TrackParams・値で戻る");
+    expect (undo.redo (*project, k), "⇧⌘Zできる");
+    expect (project->tracks[1].params == addedParams && juce::approximatelyEqual (addedParams->gain.load(), 0.6f),
+            "⇧⌘Z: 足したトラックが同じ TrackParams で戻る");
+    dir.deleteRecursively();
+}
+
+void testExternalReloadClassifyKind()
+{
+    beginTest ("external reload: classifyKind");
+    const auto dir = makeTempDir();
+    auto project = ExtTest::makeProject (dir);
+    expect (project != nullptr, "テスト用プロジェクトを作れること");
+    if (project == nullptr)
+        { dir.deleteRecursively(); return; }
+
+    using K = UndoStack::EditKind;
+    const auto kindOf = [&] (const std::function<void (juce::DynamicObject&)>& edit)
+    {
+        auto loaded = ExtTest::loadEdited (*project, edit);
+        return loaded != nullptr ? ExternalReload::classifyKind (project->tracks, project->bpm, loaded->tracks, loaded->bpm)
+                                 : K::sampleValue; // 読めなかった（テスト失敗を示す値）
+    };
+    expect (kindOf ([] (juce::DynamicObject& r) { ExtTest::trackObj (r, 0).setProperty ("volume", 0.2); }) == K::clipValue,
+            "音量だけ → clipValue");
+    expect (kindOf ([] (juce::DynamicObject& r)
+            {
+                auto& clipObj = *(*ExtTest::trackObj (r, 0).getProperty ("clips").getArray())[0].getDynamicObject();
+                clipObj.setProperty ("gain", 1.5);
+                clipObj.setProperty ("fadeInSamples", 100);
+            }) == K::clipValue,
+            "クリップの gain・フェードだけ → clipValue");
+    expect (kindOf ([] (juce::DynamicObject& r)
+            {
+                auto& region = *(*ExtTest::trackObj (r, 1).getProperty ("regions").getArray())[0].getDynamicObject();
+                region.getProperty ("notes").getArray()->getReference (0).getDynamicObject()->setProperty ("startPpq", 480);
+            }) == K::structure,
+            "ノートを1つ動かした → structure");
+    expect (kindOf ([] (juce::DynamicObject& r) { r.setProperty ("bpm", 95.0); }) == K::structure,
+            "BPMだけ → structure");
+    expect (kindOf ([] (juce::DynamicObject& r)
+            {
+                auto& clipObj = *(*ExtTest::trackObj (r, 0).getProperty ("clips").getArray())[0].getDynamicObject();
+                clipObj.setProperty ("startSample", 4410);
+            }) == K::structure,
+            "クリップを動かした → structure");
+    expect (kindOf ([] (juce::DynamicObject& r) { ExtTest::trackObj (r, 1).setProperty ("gmProgram", 5); }) == K::structure,
+            "楽器を変えた → structure");
+    dir.deleteRecursively();
+}
+
+void testExternalReloadReferencedWavs()
+{
+    beginTest ("external reload: undo protects both versions' wavs");
+    const auto dir = makeTempDir();
+    auto project = ExtTest::makeProject (dir);
+    expect (project != nullptr, "テスト用プロジェクトを作れること");
+    if (project == nullptr)
+        { dir.deleteRecursively(); return; }
+
+    // AI が新しい WAV を置き、クリップの参照をそちらへ差し替えた
+    writeTestWav (project->directory.getChildFile ("clip-002.wav"), 4410);
+    auto loaded = ExtTest::loadEdited (*project, [] (juce::DynamicObject& r)
+    {
+        auto& clipObj = *(*ExtTest::trackObj (r, 0).getProperty ("clips").getArray())[0].getDynamicObject();
+        clipObj.setProperty ("file", "clip-002.wav");
+    });
+    expect (loaded != nullptr, "AIの版を読めること");
+    if (loaded == nullptr)
+        { dir.deleteRecursively(); return; }
+    UndoStack undo;
+    ExternalReload::apply (*project, *loaded, undo, project->memo);
+    expect (undo.referencedWavs().contains ("clip-001.wav"), "前の版の WAV を undo が守る");
+    juce::String error;
+    expect (project->save (error, undo.referencedWavs()), "保存できること");
+    expect (project->directory.getChildFile ("clip-001.wav").existsAsFile(), "保存しても前の版の WAV は消えない");
+
+    UndoStack::EditKind k {};
+    undo.undo (*project, k);
+    expect (undo.referencedWavs().contains ("clip-002.wav"), "⌘Z後は AIの版の WAV を redo が守る");
+    dir.deleteRecursively();
+}
+
+void testExternalReloadDecisions()
+{
+    beginTest ("external reload: decisions");
+    using ExternalReload::Action;
+    using ExternalReload::PreAction;
+    expect (ExternalReload::beforeLoad (true, true) == PreAction::ignoreOwn, "自分の保存は保留より先に捨てる");
+    expect (ExternalReload::beforeLoad (false, true) == PreAction::defer, "保留の条件 → defer");
+    expect (ExternalReload::beforeLoad (false, false) == PreAction::proceed, "それ以外 → 読む");
+
+    expect (ExternalReload::afterLoad (false, 1, 2, true, true) == Action::invalid, "読めない → invalid（押しても）");
+    expect (ExternalReload::afterLoad (true, 7, 7, false, false) == Action::same, "同じ中身 → same（手作業ありでも）");
+    expect (ExternalReload::afterLoad (true, 1, 2, true, false) == Action::reload, "既知の版にいる → reload");
+    expect (ExternalReload::afterLoad (true, 1, 2, false, false) == Action::block, "手作業あり → block");
+    expect (ExternalReload::afterLoad (true, 1, 2, false, true) == Action::reload, "トーストを押した → reload");
+
+    expect (! ExternalReload::sampleRateConflicts (0.0, 48000.0), "LaLa が未確定なら食い違わない");
+    expect (! ExternalReload::sampleRateConflicts (48000.0, 0.0), "ファイルが0なら食い違わない");
+    expect (ExternalReload::sampleRateConflicts (44100.0, 48000.0), "両方確定で違えば食い違う");
+    expect (ExternalReload::invalidReason (false, {}, false) == "parse", "読めない → parse");
+    expect (ExternalReload::invalidReason (true, {}, true) == "sample_rate", "SR の食い違い → sample_rate");
+    expect (ExternalReload::invalidReason (true, {}, false).isEmpty(), "問題なし → 空");
+
+    expect (ExternalReload::mergeMemo ("base", "base", "ai memo") == "ai memo", "LaLaでメモを変えていなければファイルのメモ");
+    expect (ExternalReload::mergeMemo ("draft", "base", "ai memo") == "draft", "LaLaで書きかけならLaLaのメモ");
+}
+
+void testExternalReloadUndoEdges()
+{
+    beginTest ("external reload: abandon / maxDepth");
+    const auto dir = makeTempDir();
+    auto project = ExtTest::makeProject (dir);
+    expect (project != nullptr, "テスト用プロジェクトを作れること");
+    if (project == nullptr)
+        { dir.deleteRecursively(); return; }
+    auto& p0 = *project->tracks[0].params;
+    const auto editVolume = [] (double v) { return [v] (juce::DynamicObject& r) { ExtTest::trackObj (r, 0).setProperty ("volume", v); }; };
+    UndoStack::EditKind k {};
+
+    // begin の後に外部読み込みが積まれたら、古いトークンの abandon は外部読み込みの1件を消さない
+    {
+        UndoStack undo;
+        const auto token = undo.begin (*project);
+        auto loaded = ExtTest::loadEdited (*project, editVolume (0.3));
+        ExternalReload::apply (*project, *loaded, undo, project->memo);
+        undo.abandon (token);
+        expect (undo.undo (*project, k) && juce::approximatelyEqual (p0.gain.load(), 0.5f),
+                "abandon の後も外部読み込みの1件が残り、⌘Zで元の版の音量へ戻る");
+        expect (undo.redo (*project, k) && juce::approximatelyEqual (p0.gain.load(), 0.3f), "⇧⌘ZでAIの版");
+    }
+
+    // 深さの上限で先頭が押し出されても、外部読み込みの1件は往復する
+    {
+        p0.gain.store (0.5f);
+        UndoStack undo;
+        for (int i = 0; i < UndoStack::maxDepth; ++i)
+            undo.begin (*project);
+        auto loaded = ExtTest::loadEdited (*project, editVolume (0.25));
+        ExternalReload::apply (*project, *loaded, undo, project->memo);
+        int depth = 0;
+        while (undo.canUndo() && depth <= UndoStack::maxDepth + 1)
+        {
+            undo.undo (*project, k);
+            ++depth;
+            if (depth == 1)
+                expect (juce::approximatelyEqual (p0.gain.load(), 0.5f), "押し出しの後も⌘Zで元の版の音量");
+        }
+        expect (depth == UndoStack::maxDepth, "深さは上限のまま（先頭が1件押し出された）");
+        for (int i = 0; i < depth; ++i)
+            undo.redo (*project, k);
+        expect (juce::approximatelyEqual (p0.gain.load(), 0.25f), "⇧⌘Zで全部やり直すとAIの版の音量");
+    }
+    dir.deleteRecursively();
+}
+
+void testExternalFileWatch()
+{
+    beginTest ("external reload: FileWatch");
+    using FW = ExternalReload::FileWatch;
+    FW watch;
+    const FW::Stat s0 { true, 1000, 100 };
+    watch.setBaseline ("base", s0);
+    expect (! watch.poll (s0, 0) && ! watch.poll (s0, 5000), "変わっていなければ判定しない");
+
+    // 書き込み途中（stat が動いている間）は待ち、落ち着いてから1回だけ
+    const FW::Stat s1 { true, 2000, 50 };
+    const FW::Stat s2 { true, 2100, 120 };
+    expect (! watch.poll (s1, 6000), "変わった直後は待つ");
+    expect (! watch.poll (s2, 6200), "まだ動いている → 待つ");
+    expect (! watch.poll (s2, 6500), "落ち着き待ちの途中");
+    expect (watch.poll (s2, 6700), "settleMs 動かなければ判定に回す");
+    watch.markJudged (s2); // invalid だった（基準は更新しない）
+    expect (! watch.poll (s2, 7200) && ! watch.poll (s2, 9000), "invalid の通知は1回だけ（同じ stat では読み直さない）");
+    expect (! watch.isBaseline ("same json again"), "基準は invalid で更新されていない");
+
+    // AI が WAV を置いて同じ JSON を書き直した（文字列は同じ・stat は変わる）→ 判定に回る
+    const FW::Stat s3 { true, 9100, 120 };
+    expect (! watch.poll (s3, 9100) && watch.poll (s3, 9600), "同じ文字列の書き直しも判定に回る");
+
+    // 保留（defer）→ 次の落ち着いたポーリングで判定し直す（呼び出し側は判定のたびに markJudged し、
+    // 保留のときだけ requestRejudge も呼ぶ）
+    watch.markJudged (s3);
+    watch.requestRejudge();
+    expect (watch.poll (s3, 10100), "保留は stat が同じでも判定し直す");
+    watch.markJudged (s3);
+    expect (! watch.poll (s3, 10600), "判定し直しは1回ずつ");
+
+    // 自分の保存
+    const FW::Stat s4 { true, 11000, 130 };
+    watch.setBaseline ("mine", s4);
+    expect (watch.isBaseline ("mine") && ! watch.poll (s4, 11500), "自分の保存は判定に回さない");
+}
+
+void testWavGcGuard()
+{
+    beginTest ("external reload: WavGcGuard");
+    const auto dir = makeTempDir();
+    auto project = ExtTest::makeProject (dir);
+    expect (project != nullptr, "テスト用プロジェクトを作れること");
+    if (project == nullptr)
+        { dir.deleteRecursively(); return; }
+    const auto pdir = project->directory;
+    writeTestWav (pdir.getChildFile ("clip-050.wav"), 100); // 開いた時点から在る未参照（古い掃除残り）
+
+    ExternalReload::WavGcGuard guard;
+    guard.noteExisting (pdir);
+    guard.noteReferenced (*project);
+
+    writeTestWav (pdir.getChildFile ("clip-002.wav"), 100); // AI が置いた（まだ JSON に書いていない）
+    writeTestWav (pdir.getChildFile ("instr-009.wav"), 100);
+    const auto keep = guard.protectedFiles (pdir);
+    expect (keep.contains ("clip-002.wav") && keep.contains ("instr-009.wav"), "あとから現れた未参照は守る");
+    expect (! keep.contains ("clip-050.wav") && ! keep.contains ("clip-001.wav"), "開いた時点から在るものは守らない");
+
+    juce::String error;
+    expect (project->save (error, keep), "保存できること");
+    expect (pdir.getChildFile ("clip-002.wav").existsAsFile(), "保存しても AI の WAV は残る");
+    expect (! pdir.getChildFile ("clip-050.wav").existsAsFile(), "開いた時点から在る未参照は今どおり消える");
+
+    // 一度参照してから外れたものは守らない
+    guard.noteReferenced (juce::StringArray { "clip-002.wav" });
+    expect (! guard.protectedFiles (pdir).contains ("clip-002.wav"), "一度参照したら守らない");
+    expect (project->save (error, guard.protectedFiles (pdir)), "再保存できること");
+    expect (! pdir.getChildFile ("clip-002.wav").existsAsFile(), "参照から外れた WAV は消える");
+    dir.deleteRecursively();
+}
+
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI juceInit; // MessageManager 初期化（AUインスタンス化に必要）
@@ -16860,6 +17404,16 @@ int main (int argc, char** argv)
     testMixMeasure();
     testHeadlessSectionsAndRanges();
     testHeadlessPrepareClipDomains();
+    testProjectJsonTextAndDigests();
+    testLoadReuseAndIssues();
+    testExternalReloadMixRoundtrip();
+    testExternalReloadTracksAddRemove();
+    testExternalReloadClassifyKind();
+    testExternalReloadReferencedWavs();
+    testExternalReloadDecisions();
+    testExternalReloadUndoEdges();
+    testExternalFileWatch();
+    testWavGcGuard();
 
 
     if (failureCount > 0)

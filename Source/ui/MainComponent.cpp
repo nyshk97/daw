@@ -746,6 +746,15 @@ MainComponent::MainComponent (std::unique_ptr<Project> projectToOpen)
     reconcileClipRenderState (/*immediate=*/ true);
     if (project->modifiedOnLoad)
         setDirty (true); // 読込時に補正を無効化した＝開いた直後から保存が必要（「永続状態＝鳴っている音」）
+
+    // 外部変更の監視の基準（開いた時点のファイル＝最初の既知の版）。reconcile の後に取る
+    //（reconcile が保存されるキーを書き換えることがあり、先に取ると何もしていないのに手作業ありになる）
+    wavGcGuard.noteExisting (project->directory);
+    wavGcGuard.noteReferenced (*project);
+    setFileBaseline (projectFile().loadFileAsString(), project->digest (Project::DigestScope::content),
+                     project->modifiedOnLoad ? std::nullopt
+                                             : std::optional<juce::int64> (project->digest (Project::DigestScope::contentWithMemo)),
+                     project->memo);
     pushSnapshot();
     syncCycleToTransport(); // 保存済みサイクルを読み込んだ時点で反映（SR確定後はTimerが再同期する）
     updateTransportButtons();
@@ -793,6 +802,11 @@ void MainComponent::timerCallback()
     }
 
     snapshots.deleteRetired(); // 旧スナップショット（＋退役したGM音源）の解放は必ずメッセージスレッドで
+    if (++externalPollTick >= 15) // 30Hz の 15tick = 0.5 秒ごとに project.json の外部変更を見る
+    {
+        externalPollTick = 0;
+        pollExternalChange();
+    }
     filePreview.deleteRetired();
     pitchEditorTick(); // 解析ワーカーの結果回収（pull 型）・単独試聴の掃除
     if (auto error = filePreview.takeError(); error.isNotEmpty())
@@ -1479,6 +1493,14 @@ void MainComponent::resetTrackPeakHolds()
 
 void MainComponent::afterHistoryRestore (UndoStack::EditKind kind)
 {
+    syncAfterModelReplace (kind);
+    setDirty (true);
+    refreshDirtyFromFile(); // ⌘Z / ⇧⌘Z でファイルと同じ中身に戻ったら●を消す
+    timeline.refresh();
+}
+
+void MainComponent::syncAfterModelReplace (UndoStack::EditKind kind)
+{
     resetTrackPeakHolds();
     timeline.clearSelection();
     headers.rebuild();
@@ -1519,8 +1541,19 @@ void MainComponent::afterHistoryRestore (UndoStack::EditKind kind)
         pushSnapshot(); // SynthBank も復元後のトラック構成に同期される
     }
 
-    setDirty (true);
-    timeline.refresh();
+    // 外部変更の読み込みの1件はミキサー値も戻す（UndoStack::pushExternal）。値の表示を引き直す
+    //（selectTrack は構成の同期で、同じ TrackParams の値の変化までは拾わない）
+    mixerWindow.content().refreshValues();
+    headers.refreshValues();
+    if (fxEditor.isOpen())
+        fxEditor.refreshValues();
+    eqDetail.refreshFromModel();
+    compDetail.refreshFromModel();
+    satDetail.refreshFromModel();
+    lofiDetail.refreshFromModel();
+    // バス・Master の詳細（Reverb / Delay / Limiter）は、上の selectTrack → syncFxDetail の載せ直し
+    //（setBus / setMaster が値を読み直す）で追従する
+    rightPanel.refreshMemoFromModel();
 }
 
 void MainComponent::openPianoRoll (int trackIndex, int regionIndex)
@@ -1699,6 +1732,32 @@ void MainComponent::debugSetCompParams (bool enabled, const Comp::Values& values
     Comp::store (params.comp, Comp::normalized (values));
     compDetail.refreshFromModel();
     fxEditor.refreshValues();
+}
+
+void MainComponent::debugAction (const juce::String& name)
+{
+    if (name == "undo")
+        performUndo();
+    else if (name == "redo")
+        performRedo();
+    else if (name == "save")
+        trySave();
+    else if (name == "edit")
+    {
+        // フェーダー操作と同じ（undo 対象外の値＋dirty 化）
+        if (selectedTrack >= 0 && selectedTrack < (int) project->tracks.size())
+            project->tracks[(size_t) selectedTrack].params->gain.store (0.123f);
+        setDirty (true);
+        mixerWindow.content().refreshValues();
+        headers.refreshValues();
+    }
+    else if (name == "toast")
+    {
+        if (externalPending)
+            handleExternalChange (ExternalSource::toast);
+    }
+    Log::info ("debug.action", "name=" + name + " dirty=" + juce::String ((int) dirty)
+                                   + " pending=" + juce::String ((int) externalPending));
 }
 
 void MainComponent::debugStartPlayback()
@@ -4569,6 +4628,21 @@ bool MainComponent::trySave()
     if (engine.isRecording())
         return false;
 
+    // 外の project.json が、LaLa が最後に読んだ・書いたときから変わっていたら、上書きする前に確かめる
+    //（保留中の外部変更・ポーリングが気づく前の書き込み。比べるのは文字列＝touch や同じ中身の書き直しでは出さない）
+    if (externalPending || ! fileWatch.isBaseline (projectFile().loadFileAsString()))
+    {
+        showSaveConflictDialog();
+        return false;
+    }
+    return saveNow();
+}
+
+bool MainComponent::saveNow()
+{
+    if (engine.isRecording())
+        return false;
+
     cancelGachaPreview(); // 未確定の仮リージョンを保存に混入させない
 
     project->bpm = transport.bpm.load();
@@ -4585,14 +4659,288 @@ bool MainComponent::trySave()
     if (itemClipboard.kind == ItemClipboard::Kind::audioClip
         && itemClipboard.clip.fileName.isNotEmpty())
         keepWavs.addIfNotAlreadyThere (itemClipboard.clip.fileName);
-    if (! project->save (error, keepWavs, keepSidecars))
+    // AI が置いて、まだ project.json に書いていない WAV（このセッションで一度も参照していない新しいファイル）
+    wavGcGuard.noteReferenced (*project);
+    keepWavs.addArray (wavGcGuard.protectedFiles (project->directory));
+    juce::String written;
+    if (! project->save (error, keepWavs, keepSidecars, &written))
     {
         showAlert (jp (u8"保存に失敗しました"), error);
         return false;
     }
     Log::info ("project.save", "name=" + project->name());
+    setFileBaseline (written, project->digest (Project::DigestScope::content),
+                     project->digest (Project::DigestScope::contentWithMemo), project->memo);
+    clearExternalPending();
     setDirty (false);
     return true;
+}
+
+// ---- project.json の外部変更 ----
+
+namespace
+{
+juce::String shortHash (const juce::String& text)
+{
+    return juce::String::toHexString (text.hashCode64()).paddedLeft ('0', 16).substring (0, 8);
+}
+
+juce::String deferReasonText (const juce::String& reason)
+{
+    if (reason == "recording")  return jp (u8"録音中");
+    if (reason == "pitch_edit") return jp (u8"ピッチ補正の編集中");
+    if (reason == "gacha")      return jp (u8"ガチャの試聴中");
+    if (reason == "busy")       return jp (u8"書き出し・取り込みの実行中");
+    if (reason == "menu")       return jp (u8"メニューやダイアログが開いている");
+    if (reason == "mouse")      return jp (u8"マウス操作中");
+    if (reason == "text")       return jp (u8"入力中");
+    return reason;
+}
+
+juce::String invalidReasonText (const juce::String& reason)
+{
+    if (reason == "parse")       return jp (u8"JSONとして読めません");
+    if (reason == "missing_wav") return jp (u8"参照しているWAVがありません");
+    if (reason == "bad_range")   return jp (u8"クリップの範囲がWAVの外です");
+    if (reason == "sample_rate") return jp (u8"サンプルレートが違います");
+    return reason;
+}
+} // namespace
+
+void MainComponent::setFileBaseline (const juce::String& text, juce::int64 contentDigest,
+                                     std::optional<juce::int64> withMemoDigest, const juce::String& fileMemo)
+{
+    fileWatch.setBaseline (text, ExternalReload::FileWatch::statOf (projectFile()));
+    knownVersions.insert (contentDigest);
+    fileDigestWithMemo = withMemoDigest;
+    baseMemo = fileMemo;
+}
+
+void MainComponent::refreshDirtyFromFile()
+{
+    if (dirty && fileDigestWithMemo.has_value()
+        && project->digest (Project::DigestScope::contentWithMemo) == *fileDigestWithMemo)
+        setDirty (false);
+}
+
+void MainComponent::showExternalPendingToast()
+{
+    juce::Component::SafePointer<MainComponent> safe (this);
+    toast.setSticky (jp (u8"外の変更を保留中（未保存の変更あり）— クリックで読み込む"), [safe]
+    {
+        if (safe != nullptr)
+            safe->handleExternalChange (ExternalSource::toast);
+    });
+}
+
+void MainComponent::clearExternalPending()
+{
+    externalPending = false;
+    toast.clearSticky();
+}
+
+void MainComponent::showSaveConflictDialog()
+{
+    if (saveConflictDialogOpen)
+        return;
+    saveConflictDialogOpen = true;
+    Log::info ("project.external.save_conflict", "pending=" + juce::String ((int) externalPending));
+    juce::Component::SafePointer<MainComponent> safe (this);
+    juce::NativeMessageBox::showAsync (
+        juce::MessageBoxOptions()
+            .withIconType (juce::MessageBoxIconType::WarningIcon)
+            .withTitle (jp (u8"project.json が外で変更されています"))
+            .withMessage (jp (u8"LaLaの内容で上書きすると、外の変更は消えます。外の変更を読み込むと、"
+                              u8"LaLaの未保存の変更は⌘Zで戻せます。"))
+            .withButton (jp (u8"上書き保存"))
+            .withButton (jp (u8"外の変更を読み込む"))
+            .withButton (jp (u8"キャンセル")),
+        [safe] (int result)
+        {
+            if (safe == nullptr)
+                return;
+            safe->saveConflictDialogOpen = false;
+            if (result == 0)
+            {
+                Log::info ("project.external.overwrite");
+                safe->saveNow();
+            }
+            else if (result == 1)
+            {
+                // ダイアログの後始末（モーダル状態）が済んでから判定する（済む前だと保留の条件に当たる）
+                juce::MessageManager::callAsync ([safe]
+                {
+                    if (safe != nullptr)
+                        safe->handleExternalChange (ExternalSource::dialog);
+                });
+            }
+        });
+}
+
+juce::String MainComponent::externalDeferReason() const
+{
+    // 判定より前に止める条件（決定表「保留の行」）。メニューや吹き出しはトラック・アイテムを index で
+    // つかんでいるので、その間に構成が変わると別のアイテムを触る
+    if (engine.isRecording())
+        return "recording";
+    if (pitchEdit.has_value())
+        return "pitch_edit";
+    if (gachaSession.hasPreview())
+        return "gacha"; // 試聴中の仮配置を、外からの書き込みで黙って撤去しない
+    if (bounceActive || importActive || isUrlImporting() || analysisActive)
+        return "busy";
+    if (saveConflictDialogOpen)
+        return "menu"; // 保存の確認ダイアログ（ネイティブのダイアログはモーダル数に入る保証が無い）
+    if (auto* modal = juce::ModalComponentManager::getInstance(); modal != nullptr && modal->getNumModalComponents() > 0)
+        return "menu"; // PopupMenu・吹き出し・その場の入力欄（Label::showEditor）
+    if (juce::ModifierKeys::getCurrentModifiersRealtime().isAnyMouseButtonDown())
+        return "mouse";
+    // その場で編集する欄（BPM欄・トラック名・小節数の入力）。メモ欄は入れない（メモは別の規則で扱い、
+    // キーボードのフォーカスは LaLa が裏に回っても残るので、入れるといつまでも保留になる）
+    if (auto* focused = juce::Component::getCurrentlyFocusedComponent();
+        focused != nullptr && focused->isShowing() && dynamic_cast<juce::TextEditor*> (focused) != nullptr
+        && dynamic_cast<MemoEditor*> (focused) == nullptr)
+        return "text";
+    return {};
+}
+
+void MainComponent::pollExternalChange()
+{
+    wavGcGuard.noteReferenced (*project); // 「このセッションで一度でも参照した」の記録（GCの保護）
+    if (fileWatch.poll (ExternalReload::FileWatch::statOf (projectFile()), juce::Time::currentTimeMillis()))
+        handleExternalChange (ExternalSource::poll);
+}
+
+void MainComponent::handleExternalChange (ExternalSource source)
+{
+    const auto file = projectFile();
+    fileWatch.markJudged (ExternalReload::FileWatch::statOf (file));
+    const auto text = file.loadFileAsString();
+    const bool userRequested = source != ExternalSource::poll;
+    const juce::String sourceName = source == ExternalSource::poll ? "poll" : source == ExternalSource::toast ? "toast" : "dialog";
+
+    const auto deferReason = externalDeferReason();
+    switch (ExternalReload::beforeLoad (fileWatch.isBaseline (text), deferReason.isNotEmpty()))
+    {
+        case ExternalReload::PreAction::ignoreOwn:
+            lastDeferLogged.clear();
+            clearExternalPending(); // 保留していた変更が無くなった（同じ中身に書き戻された等）
+            return;
+        case ExternalReload::PreAction::defer:
+            fileWatch.requestRejudge(); // 保留が解けたら判定し直す
+            if (lastDeferLogged != deferReason)
+            {
+                Log::info ("project.external.deferred", "reason=" + deferReason + " hash=" + shortHash (text));
+                lastDeferLogged = deferReason;
+            }
+            if (userRequested)
+                toast.show (deferReasonText (deferReason) + jp (u8"のため保留中"), false, nullptr);
+            return;
+        case ExternalReload::PreAction::proceed:
+            break;
+    }
+    lastDeferLogged.clear();
+
+    // 一時の Project に読む（WAV・サンプル・カーブはメモリのものを使い回す）
+    juce::StringArray warnings;
+    juce::String error;
+    Project::LoadOptions options;
+    options.jsonText = text;
+    const auto reuse = ExternalReload::collectReuse (*project);
+    options.reuse = &reuse;
+    options.minNextId = project->peekNextId();
+    Project::LoadIssues issues;
+    auto loaded = Project::load (project->directory, warnings, error, options, &issues);
+    const bool srConflict = loaded != nullptr
+                            && ExternalReload::sampleRateConflicts (project->sampleRate, loaded->sampleRate);
+    const auto reason = ExternalReload::invalidReason (loaded != nullptr, issues, srConflict);
+
+    juce::int64 loadedDigest = 0, loadedDigestWithMemo = 0;
+    if (reason.isEmpty())
+    {
+        // 判定の前に reconcile（かけないと renderDomain* の差で、何もしていないのに中身が違って見える）
+        ClipDomains::reconcile (*loaded, renderSampleRate());
+        loadedDigest = loaded->digest (Project::DigestScope::content);
+        loadedDigestWithMemo = loaded->digest (Project::DigestScope::contentWithMemo);
+    }
+    const auto currentDigest = project->digest (Project::DigestScope::content);
+    const auto action = ExternalReload::afterLoad (reason.isEmpty(), loadedDigest, currentDigest,
+                                                   knownVersions.count (currentDigest) > 0, userRequested);
+    const auto hash = shortHash (text);
+
+    switch (action)
+    {
+        case ExternalReload::Action::invalid:
+            Log::warn ("project.external.invalid", "reason=" + reason + " hash=" + hash
+                                                       + (warnings.isEmpty() ? juce::String() : " warnings=" + warnings.joinIntoString (" / ")));
+            toast.show (jp (u8"外の project.json を読み込めませんでした（") + invalidReasonText (reason) + jp (u8"）"),
+                        true, nullptr);
+            return;
+
+        case ExternalReload::Action::same:
+        {
+            // メモは中身の比較に入れないので、メモだけの書き換えはここに来る。取り込む規則は読み込みと同じ
+            const auto mergedMemo = ExternalReload::mergeMemo (project->memo, baseMemo, loaded->memo);
+            const bool memoTaken = mergedMemo != project->memo;
+            // memo=kept: ファイルのメモと違うが、LaLa で書きかけなので残した（AI がログで見分けて人に伝える）
+            const juce::String memoState = memoTaken ? "1" : (project->memo != loaded->memo ? "kept" : "0");
+            if (memoTaken)
+            {
+                project->memo = mergedMemo;
+                rightPanel.refreshMemoFromModel();
+                setDirty (true); // ファイルと一致すれば下の refreshDirtyFromFile が消す
+            }
+            setFileBaseline (text, loadedDigest,
+                             loaded->modifiedOnLoad ? std::nullopt : std::optional<juce::int64> (loadedDigestWithMemo),
+                             loaded->memo);
+            clearExternalPending();
+            refreshDirtyFromFile();
+            Log::info ("project.external.same", "hash=" + hash + " source=" + sourceName + " memo=" + memoState);
+            return;
+        }
+
+        case ExternalReload::Action::block:
+            if (! externalPending)
+                Log::info ("project.external.blocked", "hash=" + hash);
+            externalPending = true;
+            showExternalPendingToast();
+            return;
+
+        case ExternalReload::Action::reload:
+            break;
+    }
+
+    // 読み込む（undo 1件）。前の版を取る → 反映 → 積む、は ExternalReload::apply に閉じてある
+    const auto selectedId = selectedTrack >= 0 && selectedTrack < (int) project->tracks.size()
+                                ? project->tracks[(size_t) selectedTrack].id : (juce::uint64) 0;
+    const auto fileMemo = loaded->memo;
+    const bool comparable = ! loaded->modifiedOnLoad;
+    const auto kind = ExternalReload::apply (*project, *loaded, undoStack, baseMemo);
+
+    // 選択中のトラックは id で選び直す（無ければ今の index のままクランプ）
+    for (size_t i = 0; i < project->tracks.size(); ++i)
+        if (selectedId != 0 && project->tracks[i].id == selectedId)
+            selectedTrack = (int) i;
+    syncAfterModelReplace (kind);
+
+    // 判定に使った一時の Project の中身と、反映後の本体の中身を、両方とも既知の版にする
+    //（本体の activeDomain やレンダーの状態で reconcile の結果が変わり得る）
+    const auto appliedDigest = project->digest (Project::DigestScope::content);
+    if (appliedDigest != loadedDigest)
+        Log::warn ("project.external.digest_mismatch", "hash=" + hash);
+    knownVersions.insert (appliedDigest);
+    setFileBaseline (text, loadedDigest, comparable ? std::optional<juce::int64> (loadedDigestWithMemo) : std::nullopt,
+                     fileMemo);
+    clearExternalPending();
+    setDirty (true);
+    refreshDirtyFromFile(); // LaLa の書きかけのメモを残した・補正を無効化した、のときだけ●が残る
+    timeline.refresh();
+
+    Log::info ("project.external.reload", juce::String ("kind=") + (kind == UndoStack::EditKind::structure ? "structure" : "clipValue")
+                                              + " source=" + sourceName + " hash=" + hash);
+    for (auto& w : warnings)
+        Log::warn ("project.external.reload_warning", w);
+    toast.show (jp (u8"外の変更を読み込みました — ⌘Zで前の版"), false, nullptr);
 }
 
 juce::String MainComponent::windowTitle() const

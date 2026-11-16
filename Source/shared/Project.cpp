@@ -631,11 +631,8 @@ juce::String LoopAnchors::rootsContractJson (const LoopAnchor& anchor)
     return juce::JSON::toString (juce::var (obj));
 }
 
-bool Project::save (juce::String& error, const juce::StringArray& keepReferencedWavs,
-                    const juce::StringArray& keepSidecars)
+juce::var Project::toJsonVar() const
 {
-    directory.createDirectory();
-
     auto* root = new juce::DynamicObject();
     root->setProperty ("version", currentVersion);
     root->setProperty ("nextId", (juce::int64) nextId);
@@ -912,13 +909,47 @@ bool Project::save (juce::String& error, const juce::StringArray& keepReferenced
         masterObj->setProperty ("limiter", juce::var (limiterObj));
     }
     root->setProperty ("master", juce::var (masterObj));
+    return juce::var (root);
+}
 
+juce::String Project::toJsonText() const
+{
+    return juce::JSON::toString (toJsonVar());
+}
+
+juce::int64 Project::digest (DigestScope scope) const
+{
+    // 保存される JSON から「比較に入れない」キーを抜いてハッシュする。組み立てを save と共有するので、
+    // 保存に項目を足すと自動で比較にも入る（抜く側だけをここで決める）
+    auto root = toJsonVar();
+    if (auto* obj = root.getDynamicObject())
+    {
+        for (const char* key : { "version", "nextId", "sampleRate", "cycle" })
+            obj->removeProperty (key);
+        if (scope == DigestScope::content)
+            obj->removeProperty ("memo");
+        if (auto* tracksArray = obj->getProperty ("tracks").getArray())
+            for (auto& trackVar : *tracksArray)
+                if (auto* trackObj = trackVar.getDynamicObject())
+                    trackObj->removeProperty ("solo");
+    }
+    return juce::JSON::toString (root, true).hashCode64();
+}
+
+bool Project::save (juce::String& error, const juce::StringArray& keepReferencedWavs,
+                    const juce::StringArray& keepSidecars, juce::String* writtenText)
+{
+    directory.createDirectory();
+
+    const auto text = toJsonText();
     const auto jsonFile = directory.getChildFile ("project.json");
-    if (! jsonFile.replaceWithText (juce::JSON::toString (juce::var (root))))
+    if (! jsonFile.replaceWithText (text))
     {
         error = jp (u8"project.json の書き込みに失敗しました");
         return false;
     }
+    if (writtenText != nullptr)
+        *writtenText = text;
 
     // どのクリップ・サンプル音源からも参照されていないWAVを掃除する。
     // クリップ削除は「モデルから外すだけ」で、実ファイルの削除は保存時にここでまとめて行う
@@ -959,10 +990,17 @@ bool Project::save (juce::String& error, const juce::StringArray& keepReferenced
 
 std::unique_ptr<Project> Project::load (const juce::File& dir,
                                         juce::StringArray& warnings,
-                                        juce::String& error)
+                                        juce::String& error,
+                                        const LoadOptions& options,
+                                        LoadIssues* issues)
 {
+    LoadIssues localIssues;
+    auto& issueCount = issues != nullptr ? *issues : localIssues;
+    issueCount = {};
+
     const auto jsonFile = dir.getChildFile ("project.json");
-    const auto parsed = juce::JSON::parse (jsonFile.loadFileAsString());
+    const auto parsed = juce::JSON::parse (options.jsonText.has_value() ? *options.jsonText
+                                                                        : jsonFile.loadFileAsString());
 
     if (! parsed.isObject())
     {
@@ -1065,11 +1103,23 @@ std::unique_ptr<Project> Project::load (const juce::File& dir,
                           + anchor.libraryPath);
     }
     project->nextId = (juce::uint64) juce::jmax ((juce::int64) 1, (juce::int64) parsed.getProperty ("nextId", 1));
+    project->nextId = juce::jmax (project->nextId, options.minNextId);
 
     // 同一WAVを参照する複数クリップ（分割・複製後）が別々の全量バッファを持たないよう、
     // fileName 単位でロード結果を共有する（読めなかったWAVも nullptr を記録して再デコードを避ける）
     std::map<juce::String, std::shared_ptr<juce::AudioBuffer<float>>> wavCache;
     std::map<ContentDigest, std::shared_ptr<const PitchCurve>> curveCache; // 世代ごとに1回だけ読む
+    // 使い回し（外部変更の読み込み）。メモリにある原音・カーブを先にキャッシュへ入れておけば、
+    // 以下の読み込みは同じ経路のまま「ディスクから読まない」になる
+    if (options.reuse != nullptr)
+    {
+        for (const auto& [name, buffer] : options.reuse->wavs)
+            if (buffer != nullptr)
+                wavCache[name] = buffer;
+        for (const auto& [key, curve] : options.reuse->curves)
+            if (curve != nullptr)
+                curveCache[key] = curve;
+    }
 
     if (auto* tracksArray = parsed.getProperty ("tracks", {}).getArray())
     {
@@ -1196,6 +1246,7 @@ std::unique_ptr<Project> Project::load (const juce::File& dir,
                         if (clip.audio == nullptr)
                         {
                             warnings.add (clip.fileName + jp (u8" を読み込めないためスキップしました"));
+                            ++issueCount.missingWav;
                             continue;
                         }
 
@@ -1211,6 +1262,7 @@ std::unique_ptr<Project> Project::load (const juce::File& dir,
                         if (clip.lengthSamples <= 0)
                         {
                             warnings.add (clip.fileName + jp (u8" の参照範囲が不正なためスキップしました"));
+                            ++issueCount.badRange;
                             continue;
                         }
 
@@ -1332,14 +1384,26 @@ std::unique_ptr<Project> Project::load (const juce::File& dir,
                 {
                     // 元SRはWAV実体の値を優先する（JSONの値は診断用）
                     double sourceRate = 0.0;
-                    track.sampleAudio = loadWav (dir.getChildFile (track.sampleFile), &sourceRate);
+                    const LoadReuse::Sample* reusedSample = nullptr;
+                    if (options.reuse != nullptr)
+                        if (const auto it = options.reuse->samples.find (track.sampleFile);
+                            it != options.reuse->samples.end() && it->second.audio != nullptr)
+                            reusedSample = &it->second;
+                    if (reusedSample != nullptr)
+                    {
+                        track.sampleAudio = reusedSample->audio;
+                        sourceRate = reusedSample->sourceRate;
+                    }
+                    else
+                        track.sampleAudio = loadWav (dir.getChildFile (track.sampleFile), &sourceRate);
                     if (track.sampleAudio != nullptr)
                     {
                         track.sampleSourceRate = sourceRate;
                         track.sampleStartOffset = juce::jlimit ((juce::int64) 0,
                                                                 (juce::int64) track.sampleAudio->getNumSamples() - 1,
                                                                 track.sampleStartOffset);
-                        track.samplePeakCache = buildFullPeakCache (*track.sampleAudio);
+                        track.samplePeakCache = reusedSample != nullptr ? reusedSample->peaks
+                                                                        : buildFullPeakCache (*track.sampleAudio);
                         track.instrument = wantsSample ? InstrumentKind::sample : InstrumentKind::gm;
                     }
                     else if (wantsSample)
@@ -1348,6 +1412,7 @@ std::unique_ptr<Project> Project::load (const juce::File& dir,
                         warnings.add (track.sampleFile
                                       + jp (u8" を読み込めないため、このトラックは無音になります"));
                         track.instrument = InstrumentKind::sample;
+                        ++issueCount.missingSample;
                     }
                 }
 

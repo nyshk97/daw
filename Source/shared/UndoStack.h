@@ -3,6 +3,7 @@
 #include <functional>
 #include <vector>
 
+#include "MixValues.h"
 #include "Project.h"
 
 // 構造編集（ノート・リージョン・クリップ・トラック・セクションマーカーの追加/削除/変更）のUndo/Redo。
@@ -10,7 +11,9 @@
 //
 // 方式: 編集の直前に Project::tracks とセクションマーカーの構造コピーを積む。
 // - Clip::audio / TrackParams は shared_ptr の共有なのでコピーは安価
-// - TrackParams を共有したまま持つため、音量・ミュート・ソロはundo対象外（仕様どおり）
+// - TrackParams を共有したまま持つため、音量・ミュート・ソロはundo対象外（仕様どおり）。
+//   **例外は外部変更の読み込みの1件だけ**（pushExternal）: ミキサーの値（MixValues。ソロは除く）も持ち、
+//   ⌘Z / ⇧⌘Z でAI案と元の版の音量・FX を往復させる（docs/plans/2026-11-16-1106-external-reload.md）
 // - nextId は巻き戻さない（ID再利用による衝突を避けるため常に単調増加）
 //
 // ⚠️ Project直下の値を新たにundo対象にするときは、ここの State に足して begin/undo/redo の
@@ -102,9 +105,11 @@ public:
         if (undoStates.empty())
             return false;
         kind = undoStates.back().kind;
+        // ミキサー値は tracks を動かす前に取る（capture は project.tracks の TrackParams を読む）
+        auto mixNow = captureMixIfNeeded (undoStates.back(), project);
         redoStates.push_back ({ std::move (project.tracks), std::move (project.markers),
                                 project.fadeOutStartSixteenths, project.fadeOutEndSixteenths,
-                                project.bpm, project.key, project.loopAnchor, kind });
+                                project.bpm, project.key, project.loopAnchor, kind, std::move (mixNow) });
         stripClipDomains (redoStates.back().tracks);
         restoreFrom (undoStates, project);
         return true;
@@ -116,13 +121,25 @@ public:
         if (redoStates.empty())
             return false;
         kind = redoStates.back().kind;
+        auto mixNow = captureMixIfNeeded (redoStates.back(), project);
         undoStates.push_back ({ std::move (project.tracks), std::move (project.markers),
                                 project.fadeOutStartSixteenths, project.fadeOutEndSixteenths,
-                                project.bpm, project.key, project.loopAnchor, kind });
+                                project.bpm, project.key, project.loopAnchor, kind, std::move (mixNow) });
         stripClipDomains (undoStates.back().tracks);
         restoreFrom (redoStates, project);
         return true;
     }
+
+    // 外部変更の読み込み（pushExternal）に渡す「前の版」。中身は State（private）なので呼び出し側からは触れない
+    struct Before;
+
+    // 前の版を取る。**読み込んだ値を反映する前に**呼ぶこと: TrackParams は今の状態と undo の状態で共有して
+    // いるので、反映した後に取ると前の版のミキサー値も新しい値になり、⌘Z で何も戻らない
+    static Before captureBefore (const Project& project);
+
+    // 外部変更の読み込みを1件積む（pushCommitted と同じく、前の版を引数で受け取る）。redo履歴は破棄される。
+    // この1件をまたぐ undo / redo はミキサー値も往復させる
+    void pushExternal (Before before, EditKind kind);
 
     bool canUndo() const { return ! undoStates.empty(); }
     bool canRedo() const { return ! redoStates.empty(); }
@@ -172,7 +189,17 @@ private:
         // （解除は tracks に触らないので、ここに無いと ⌘Z がアンカーだけ取り残す）
         std::optional<LoopAnchor> loopAnchor;
         EditKind kind = EditKind::structure;
+        // 外部変更の読み込みの1件だけが持つミキサー値（それ以外の State は nullopt＝ミキサー値に触らない）
+        std::optional<MixValues> mix;
     };
+
+    // 復元する State がミキサー値を持つときだけ、反対側に積む「今の値」を取る
+    static std::optional<MixValues> captureMixIfNeeded (const State& restoring, const Project& project)
+    {
+        if (! restoring.mix.has_value())
+            return std::nullopt;
+        return MixValues::capture (project);
+    }
 
     // undo state に activeDomain（レンダー済みバッファ）を入れない。maxDepth = 100 ×
     // 3分ステレオ約69MB で数GBを抱え込むため。undo/redo 後は ClipDomains::reconcile と
@@ -197,6 +224,9 @@ private:
         project.bpm = states.back().bpm;
         project.key = states.back().key;
         project.loopAnchor = std::move (states.back().loopAnchor);
+        // ミキサー値は tracks を戻した後に書く（id で突き合わせるため）
+        if (states.back().mix.has_value())
+            states.back().mix->apply (project);
         states.pop_back();
     }
 
@@ -213,3 +243,25 @@ private:
         evicted.reset();
     }
 };
+
+struct UndoStack::Before
+{
+    State state;
+};
+
+inline UndoStack::Before UndoStack::captureBefore (const Project& project)
+{
+    return { { project.tracks, project.markers, project.fadeOutStartSixteenths, project.fadeOutEndSixteenths,
+               project.bpm, project.key, project.loopAnchor, EditKind::structure, MixValues::capture (project) } };
+}
+
+inline void UndoStack::pushExternal (Before before, EditKind kind)
+{
+    before.state.kind = kind;
+    undoStates.push_back (std::move (before.state));
+    stripClipDomains (undoStates.back().tracks);
+    if ((int) undoStates.size() > maxDepth)
+        undoStates.erase (undoStates.begin());
+    redoStates.clear();
+    dropAbandonable();
+}

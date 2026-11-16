@@ -41,6 +41,7 @@
 #include "../audio/RenderCache.h"
 #include "../audio/ReferenceAnalyzer.h"
 #include "../audio/UrlDownloader.h"
+#include "../shared/ExternalReload.h"
 #include "../shared/GachaSession.h"
 #include "../shared/PreviewFifo.h"
 #include "../shared/ReferenceAlign.h"
@@ -112,6 +113,9 @@ public:
     void debugStartBounce (const juce::File& target);
     void debugPollBounce (const juce::File& target, double startMs, int failuresAtStart);
     void debugStartPlayback();
+    // 検証用（外部変更の読み込み）: --debug-action <ms>:<name>。undo / redo = ⌘Z / ⇧⌘Z、save = ⌘S、
+    // edit = 選択トラックのフェーダーを動かす（未保存の手作業）、toast = 保留のトーストを押す
+    void debugAction (const juce::String& name);
     // 検証用（ピッチ補正。MainComponentPitch.cpp）: --pitch-editor <track> <clip> でエディタを開き、
     // --pitch-action <name> を解析完了後に実行（アクション一覧は VERIFY.md「ボーカルのピッチ補正」）、
     // --pitch-snapshot <path> でエディタウィンドウの中身を PNG 保存（ログ debug.pitch_snapshot）
@@ -164,6 +168,25 @@ private:
     // undo/redo後のUI・スナップショット同期。kind がサンプル値だけの復元ならスナップショットを
     // 再pushしない（発音中の音を切らないため。詳細は UndoStack::EditKind のコメント）
     void afterHistoryRestore (UndoStack::EditKind kind);
+    // undo / redo / 外部変更の読み込みの共通の同期（dirty とタイムラインの再描画は呼び出し側）
+    void syncAfterModelReplace (UndoStack::EditKind kind);
+
+    // ---- project.json の外部変更（AI が書き換えた等）の読み込み ----
+    // 設計の真実の源: docs/plans/2026-11-16-1106-external-reload.md（判断は shared/ExternalReload）
+    enum class ExternalSource { poll, toast, dialog };
+    juce::File projectFile() const { return project->directory.getChildFile ("project.json"); }
+    void pollExternalChange();                       // timerCallback から 0.5 秒ごと
+    void handleExternalChange (ExternalSource source);
+    juce::String externalDeferReason() const;        // 空 = 保留しない（ログの reason= に出す名前）
+    // ファイルの版を基準にする（開いた・保存した・読み込んだ・same）。withMemoDigest が nullopt なら
+    // ●をファイルとの比較で消さない（読込時に補正を無効化した＝ファイルと鳴っている音が違う）
+    void setFileBaseline (const juce::String& text, juce::int64 contentDigest,
+                          std::optional<juce::int64> withMemoDigest, const juce::String& fileMemo);
+    void refreshDirtyFromFile();                     // 中身＋memo がファイルと同じなら●を消す
+    void showExternalPendingToast();
+    void clearExternalPending();
+    void showSaveConflictDialog();
+    bool saveNow();                                  // 外部変更の確認なしで保存する（trySave の本体）
     void resetTrackPeakHolds();          // トラック構造変更時（削除・並び替え・undo等）に呼ぶ
     void openPianoRoll (int trackIndex, int regionIndex);
     void closePianoRoll();
@@ -506,6 +529,17 @@ private:
 
     int selectedTrack = -1;
     bool dirty = false;
+
+    // 外部変更の監視（handleExternalChange）
+    ExternalReload::FileWatch fileWatch;
+    ExternalReload::WavGcGuard wavGcGuard;
+    std::set<juce::int64> knownVersions;           // このセッションで読んだ・保存した・読み込んだ版の中身ダイジェスト
+    juce::String baseMemo;                          // 最後に読んだ・書いたファイルのメモ（メモの扱いの基準）
+    std::optional<juce::int64> fileDigestWithMemo; // ファイルの版の「中身＋memo」（●の判定）
+    bool externalPending = false;                   // 手作業ありで読み込みを保留している
+    juce::String lastDeferLogged;                   // deferred のログを理由ごとに1回だけ出す
+    int externalPollTick = 0;
+    bool saveConflictDialogOpen = false;
     std::vector<juce::uint64> lastSoloIds; // sキーで解除したソロ構成（トラックID）。次のsで再適用する。セッション内のみ保持
     bool focusGrabbed = false;
     juce::String previewError;

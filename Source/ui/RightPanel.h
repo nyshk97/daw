@@ -30,6 +30,8 @@ public:
     RightPanel();
 
     void setProject (Project* projectToUse);
+    // モデル側のメモが変わった（外部変更の読み込み）ときに表示を合わせる。同じなら何もしない（入力中のカーソルを保つ）
+    void refreshMemoFromModel();
     void open (Mode newMode);
     void close();
 
