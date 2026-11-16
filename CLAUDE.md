@@ -140,6 +140,7 @@ mise run test    # daw_tests（C++回帰テスト）
 
 - JUCEは`CMakeLists.txt`で **8.0.9 に pin** 済み。GOTCHAS.mdの`createWriterFor`（`AudioFormatWriterOptions`版）が実在することは`build/_deps/juce-src/modules/juce_audio_formats/format/juce_AudioFormat.h`で照合済み。**バージョンを上げるときは再照合すること**
 - プロジェクトの置き場所: `~/Music/daw/<プロジェクト名>/`（project.json＋`clip-NNN.wav`）
+- **project.jsonを画面を通さずに読み書きする前に [docs/project-format.md](docs/project-format.md) を読む**（キーごとの単位・値域・暗黙の決まり。範囲外の値はエラーにならず黙って丸められる）。`Project::save` / `load`・`Source/shared/*Params.h`の値域や既定値を変えたら、このファイルも同じコミットで直す
 - 録音フォーマット: モノラル24bit WAV。サンプルレートはデバイスに追従し project.json に記録
 - アプリログ: `~/Library/Logs/daw/`（セッションごと1ファイル）。不具合調査・動作確認の裏取りはまずここを見る（`shared/Log.h`。オーディオスレッドからは呼ばない）
 - **リリース状況の真実の源はリモート**。このリポジトリは複数マシン・複数クローンで並行開発しており、別クローンからリリースされることがある。ローカルのタグやCMakeListsのバージョンでリリース済みかを判断しない（`git fetch origin --tags` と `gh release list --repo nyshk97/daw-releases` で確認する）
