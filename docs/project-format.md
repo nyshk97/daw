@@ -38,6 +38,7 @@ project.jsonには名前と数値しか書いていない。単位・範囲・�
 | `project.external.reload kind=… source=… hash=…` | 読み込んだ | 人に「⌘Z / ⇧⌘Zで聴き比べられる」と伝える |
 | `project.external.same memo=…` | LaLaの今の中身と同じだった（メモは中身の比較に入れない）。`memo=1`はメモだけ取り込んだ、`memo=kept`はLaLaでメモを書きかけているのでファイルのメモを取り込まなかった | `memo=0`なら書いた内容がLaLaの状態と同じだっただけ。必要なら書き直す。`memo=kept`なら人に「LaLaでメモを書きかけているので、AIのメモは読み込まれていない」と伝える |
 | `project.external.blocked` | LaLaに未保存の手作業があるので保留した | 人に「LaLaの通知を押すと読み込む（LaLaの変更は⌘Zで戻せる）」と伝える |
+| `project.external.overwrite` | 外の変更が読み込まれていない状態で、人が保存の確認で「上書き保存」を選んだ。AIの変更は採られず、ファイルはLaLaの版で上書きされている | 却下として扱う。ファイルを読み直してから次の案を作る |
 | `project.external.deferred reason=…` | 録音中・メニューが開いている・ガチャの試聴中など。終わったら読む | 待つ。長く続くなら人に伝える（`reason`: `recording` `pitch_edit` `gacha` `busy` `menu` `mouse` `text`） |
 | `project.external.invalid reason=…` | 読めなかった（`parse` `missing_wav` `bad_range` `sample_rate`） | 直して書き直す。`missing_wav`ならWAVを置いてからJSONを書き直す |
 
