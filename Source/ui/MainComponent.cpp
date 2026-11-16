@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <signal.h> // kill(pid, 0) による一時ディレクトリの持ち主判定
 
+#include "../audio/BounceRequestBuilder.h"
 #include "../shared/Log.h"
 #include "../shared/MidiFileTypes.h"
 #include "../shared/MidiImport.h"
@@ -379,6 +380,7 @@ MainComponent::MainComponent (std::unique_ptr<Project> projectToOpen)
     };
     renderCache.onRenderFailed = [this] (const RenderFingerprint& failed)
     {
+        ++renderFailureCount;
         // 「永続状態＝鳴っている音」を保つ: 要求値を実効値へ巻き戻す。保存後に失敗すると
         // ディスクは新しい値・メモリは旧値になるので、巻き戻しは必ず dirty 化する（undoには積まない）
         // quiet 判定は巻き戻しの**前**に（巻き戻し後は要求値が戻って一致しない）。audio のアドレス比較だと分割兄弟の
@@ -1707,6 +1709,37 @@ void MainComponent::debugStartPlayback()
 
 void MainComponent::debugStartBounce (const juce::File& target)
 {
+    // 失敗の基準は起動から（--bounce は起動時にしか通らない。起動から900msの間に失敗すると値は
+    // もう原音へ戻っていて renderPending も解けているので、この時点の回数を基準にすると見逃す）
+    debugPollBounce (target, juce::Time::getMillisecondCounterHiRes(), 0);
+}
+
+void MainComponent::debugPollBounce (const juce::File& target, double startMs, int failuresAtStart)
+{
+    const auto waitedMs = juce::Time::getMillisecondCounterHiRes() - startMs;
+    // 失敗するとアプリは値を原音へ戻す（renderPending が解ける）ので、待ち続けると原音で書き出してしまう
+    if (renderFailureCount != failuresAtStart)
+    {
+        Log::error ("debug.bounce_aborted", "reason=render_failed waitedMs=" + juce::String ((juce::int64) std::llround (waitedMs)));
+        return;
+    }
+    const auto pending = ClipDomains::pendingRenderLabels (*project, renderSampleRate());
+    if (! pending.isEmpty())
+    {
+        if (waitedMs > 120000.0)
+        {
+            Log::error ("debug.bounce_aborted", "reason=render_timeout pending=" + pending.joinIntoString (", "));
+            return;
+        }
+        juce::Component::SafePointer<MainComponent> safe (this);
+        juce::Timer::callAfterDelay (50, [safe, target, startMs, failuresAtStart]
+        {
+            if (safe != nullptr)
+                safe->debugPollBounce (target, startMs, failuresAtStart);
+        });
+        return;
+    }
+    Log::info ("debug.bounce_wait", "waitedMs=" + juce::String ((juce::int64) std::llround (waitedMs)));
     beginBounce (target); // FileChooserだけ迂回（リクエスト構築〜レンダリングは実機能と同一経路）
 }
 #endif
@@ -2323,127 +2356,24 @@ void MainComponent::beginBounce (const juce::File& target)
         return;
     }
 
+    // 組み立ては daw_cli と共有（BounceRequestBuilder。組み立てに由来するアプリとCLIのずれを作らない）
     BounceRenderer::Request request;
-    request.sampleRate = sr;
-    request.bpm = juce::jlimit (20.0, 400.0, transport.bpm.load());
-    request.targetFile = target;
-
-    // バス・Masterも開始時の値をプレーン値へ固定する（トラックのmute/solo/gainと同じ扱い）
-    for (int b = 0; b < numSendBuses; ++b)
+    juce::String synthError;
+    const auto status = BounceRequestBuilder::buildFullMix (
+        *project, synthBank, sr, juce::jlimit (20.0, 400.0, transport.bpm.load()), {}, request, synthError);
+    if (status == BounceRequestBuilder::Status::synthFailed)
     {
-        request.busGain[b] = project->busParams[b]->gain.load();
-        request.busMute[b] = project->busParams[b]->mute.load();
+        showAlert (jp (u8"書き出しを中止しました"),
+                   jp (u8"ソフトウェア音源を作成できませんでした。\n") + synthError);
+        return;
     }
-    request.busReverb[0] = Reverb::load (project->busParams[0]->reverb);
-    request.busReverb[1] = Reverb::load (project->busParams[1]->reverb);
-    request.busDelay = Delay::load (project->busParams[2]->delay);
-    request.masterGain = project->masterParams->gain.load();
-    request.limiter = Limiter::load (project->masterParams->limiter);
-
-    // 開始時点のmute/solo/gainをプレーン値へ固定する（共有atomicのTrackParamsはワーカーへ渡さない。
-    // 保存ダイアログ表示中に変えられた値もここで確定する）
-    bool anySolo = false;
-    for (auto& track : project->tracks)
-        anySolo = anySolo || track.params->solo.load();
-
-    const double tps = Ppq::ticksPerSample (request.bpm, sr);
-    // クリップ参照とノートのフラット化を再利用（synthは空のまま）。エンジンへは渡さないので
-    // MIDI世代は進めない（進めると、この後のリージョンゲイン調整でエンジンが世代変更と誤認して
-    // 鳴っているMIDIを消音＋再発音してしまう）
-    auto snapshot = project->buildSnapshot (Project::SnapshotChange::offlineRender);
-    juce::int64 endSample = 0;
-
-    for (size_t i = 0; i < snapshot->tracks.size() && i < project->tracks.size(); ++i)
-    {
-        auto& model = project->tracks[i];
-        auto& params = *model.params;
-        const bool audible = ! params.mute.load() && (! anySolo || params.solo.load());
-        const float gain = params.gain.load();
-        if (! audible || gain <= 0.0f)
-            continue; // 非可聴トラックはリクエストに入れない（RTのprocessと同じ規則）
-
-        BounceRenderer::TrackRender trackRender;
-        trackRender.gain = gain;
-        trackRender.pan = params.pan.load();
-        for (int b = 0; b < numSendBuses; ++b)
-            trackRender.sends[b] = params.sends[b].load();
-        trackRender.loadFxFrom (params); // EQ/Comp/Sat/Lo-fi（個別コピーは漏れ事故のため禁止）
-        trackRender.clips = std::move (snapshot->tracks[i].clips);
-        trackRender.notes = std::move (snapshot->tracks[i].notes);
-
-        // 終端 = 最後のクリップ終端 / MIDIリージョン終端。リージョンは最後のノートの後の
-        // 余白も範囲に含めるため、ノート終端でなくモデル側のリージョン境界から算出する
-        // （スナップショットには境界情報が残らない）。ミュートリージョンは含めない。
-        // ループはここに効く: オーディオは展開済みのクリップ実体から取れるが、MIDIは
-        // モデル側から算出するので totalLengthPpq（ループ終端）を見ないと本体終端で切れる
-        for (auto& clip : trackRender.clips)
-            endSample = juce::jmax (endSample, clip.startSample + clip.lengthSamples);
-        if (model.type == TrackType::midi)
-            for (auto& region : model.midiRegions)
-                if (! region.muted)
-                    endSample = juce::jmax (endSample, (juce::int64) std::llround (
-                                                (double) (region.startPpq + region.totalLengthPpq()) / tps));
-
-        // 固定モード（One Shot）のサンプルはノート長でもリージョン長でもなく「サンプル全長」鳴る。
-        // テールの上限（5秒・-60dB打ち切り）に依存させず、範囲自体を末尾まで延ばす
-        // （サイクルON時はこの後で範囲を上書きするので、指定範囲どおりに切れる）
-        endSample = juce::jmax (endSample, BounceRenderer::oneShotEndSample (model, trackRender.notes,
-                                                                            request.bpm, sr));
-
-        // ノートも音声もないトラックはレンダリング対象にしない（終端への寄与は上で済んでいる。
-        // ノートのないリージョンだけのプロジェクトはリージョン終端までの無音が書き出される）
-        if (trackRender.clips.empty() && trackRender.notes.empty())
-            continue;
-
-        if (model.type == TrackType::midi)
-        {
-            // RT側の共有インスタンスとはprocessBlockが並走するため共有不可。専用に生成する
-            trackRender.synth = synthBank.createIndependent (model, sr, BounceRenderer::renderBlockSize);
-            if (trackRender.synth == nullptr)
-            {
-                auto errors = synthBank.takeCreateErrors();
-                showAlert (jp (u8"書き出しを中止しました"),
-                           jp (u8"ソフトウェア音源を作成できませんでした。\n")
-                               + errors.joinIntoString ("\n"));
-                return;
-            }
-        }
-
-        request.tracks.push_back (std::move (trackRender));
-    }
-
-    // テール（MIDIの余韻・EQ等のリングアウトを-60dB打ち切りまで書く）の要否は Request 側の
-    // 共通判定に任せる（BounceRenderer::trackWantsTail。テストも同じ入口を通る）。
-    // サイクル書き出し・曲末フェードは後段で wantTail=false に上書きされ厳密長のまま
-    request.resolveWantTail();
-
-    if (endSample <= 0)
+    if (status == BounceRequestBuilder::Status::noContent || status == BounceRequestBuilder::Status::allSilent)
     {
         showAlert (jp (u8"書き出せません"),
                    jp (u8"書き出す内容がありません（全トラックがミュート、または空です）。"));
         return;
     }
-    request.endSample = endSample;
-
-    // 曲末フェード。位置は16分音符単位のまま渡し、サンプル換算はレンダラ側が SongFade で行う
-    request.fadeOutStartSixteenths = project->fadeOutStartSixteenths;
-    request.fadeOutEndSixteenths = project->fadeOutEndSixteenths;
-
-    // サイクルON時はその範囲を書き出す（Logicのサイクル書き出しと同じ）。
-    // ループ素材用途なのでMIDIがあってもテールを付けず、出力長＝範囲サンプル長ちょうどにする
-    if (project->cycleEnabled && project->hasCycleRange())
-    {
-        const double sixteenthLen = sr * 60.0 / request.bpm / 4.0;
-        request.startSample = (juce::int64) std::llround ((double) project->cycleStartSixteenths * sixteenthLen);
-        request.endSample = (juce::int64) std::llround ((double) project->cycleEndSixteenths * sixteenthLen);
-        request.wantTail = false;
-    }
-    else
-    {
-        // 曲末フェードの終端＝曲そのものの終端。終端の置き換えとテールの落とし方は
-        // Request 側に閉じてある（テスト可能にするため。規則はそちらのコメント参照）
-        request.applySongFadeToRange();
-    }
+    request.targetFile = target;
 
     Log::info ("bounce.start", "target=" + target.getFullPathName()
                                    + " sr=" + juce::String (sr, 0)
@@ -2585,16 +2515,7 @@ void MainComponent::beginRegionBounce (const juce::File& target, int trackIndex,
 
     // バス・Masterは⌘Bと同じく開始時の値を焼き込む（=聞こえたままの経路）。
     // トラックのmute/solo・リージョン自身のmutedは見ない（明示選択が優先）
-    for (int b = 0; b < numSendBuses; ++b)
-    {
-        request.busGain[b] = project->busParams[b]->gain.load();
-        request.busMute[b] = project->busParams[b]->mute.load();
-    }
-    request.busReverb[0] = Reverb::load (project->busParams[0]->reverb);
-    request.busReverb[1] = Reverb::load (project->busParams[1]->reverb);
-    request.busDelay = Delay::load (project->busParams[2]->delay);
-    request.masterGain = project->masterParams->gain.load();
-    request.limiter = Limiter::load (project->masterParams->limiter);
+    BounceRequestBuilder::fillBusesAndMaster (*project, request);
 
     BounceRenderer::TrackRender trackRender;
     if (! BounceRenderer::buildItemRender (track, itemIndex, request.bpm, sr,

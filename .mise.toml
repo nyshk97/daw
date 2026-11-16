@@ -291,6 +291,21 @@ description = 'daw_tests（C++回帰テスト）をビルドして実行する'
 depends = ['build']
 run = 'build/daw_tests_artefacts/Debug/daw_tests'
 
+[tasks.cli]
+description = '画面なしの書き出し・測定（daw_cli）。例: mise run cli -- measure ~/Music/daw/<名前>（使い方は docs/cli.md）'
+usage = 'arg "<args>" var=#true help="render <プロジェクト> --out <mix.wav> [--section 名前|--bars a-b] [--stems フォルダ] / measure <プロジェクト|file.wav> [--section 名前|--bars a-b] [--keep-renders フォルダ]"'
+# 古いバイナリで測らないよう毎回 daw_cli だけをビルドする（アプリは触らない＝署名も走らない）。
+# ビルドの出力は標準エラーへ（measure の JSON だけが標準出力に出る）。
+# var=#true の $usage_args は各引数がシェルクォート付きで渡るので eval set -- で外す
+run = '''
+#!/usr/bin/env bash
+set -e
+eval "set -- $usage_args"
+[ -f build/CMakeCache.txt ] || cmake -B build -DCMAKE_BUILD_TYPE=Debug >&2
+cmake --build build --target daw_cli >&2
+exec build/daw_cli_artefacts/Debug/daw_cli "$@"
+'''
+
 [tasks."test:release"]
 description = 'daw_tests（Release版）をビルドして実行する（レンダリング回帰ハッシュのRelease採取に使う）'
 run = '''

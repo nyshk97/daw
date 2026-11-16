@@ -54,7 +54,8 @@ public:
 
     std::shared_ptr<const RenderedDomain> lookup (const RenderFingerprint& fingerprint);
 
-    // ---- テスト用（アプリ本体では使わない）----
+    // ---- 画面なしの利用者向け（daw_cli の HeadlessRender::prepareClipDomains・daw_tests）----
+    // アプリ本体は Timer / AsyncUpdater 経由で回すので使わない
     bool isIdle() const;                  // 待機・実行中・未配達の完了なし
     bool waitForRenders (int timeoutMs);  // 待機＋実行中が空になるまでブロック
     void drainCompletedNow();             // handleAsyncUpdate と同じ配達処理を同期で行う

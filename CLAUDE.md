@@ -64,6 +64,7 @@
 - **ボーカルのピッチ補正**（クリップ単位・非破壊・独立ウィンドウ。YIN 検出＋WORLD 再合成・自動スナップ＋ノート手直し・横移動は隣接吸収・解析はサイドカー世代保存）
 - **リファレンスビート**: 参照曲の分析（Python外部パイプライン・並列実行）・アプリ内レポート・ドラム/ベースガチャ・ループトラック・制約カード・アンカーカード
 - **配布**: Release版のSparkle自動アップデート（`daw-releases`）
+- **画面なしの書き出し・測定**（`daw_cli`。AIがproject.jsonを書き換えて、書き出した音を測り直して確かめる用。ステム・セクション別の測定・リファレンスWAVの測定。[docs/cli.md](docs/cli.md)）
 
 まだ作らないもの:
 
@@ -131,6 +132,7 @@
 mise run build   # dev版ビルド（初回はconfigure＝JUCE 8.0.9取得も自動。数分かかる）
 mise run start   # LaLa-dev.app を起動
 mise run test    # daw_tests（C++回帰テスト）
+mise run cli -- measure ~/Music/daw/<名前>   # 画面なしの書き出し・測定（daw_cli。使い方は docs/cli.md）
 # 素のコマンド: cmake -B build -DCMAKE_BUILD_TYPE=Debug && cmake --build build
 ```
 
@@ -140,7 +142,7 @@ mise run test    # daw_tests（C++回帰テスト）
 
 - JUCEは`CMakeLists.txt`で **8.0.9 に pin** 済み。GOTCHAS.mdの`createWriterFor`（`AudioFormatWriterOptions`版）が実在することは`build/_deps/juce-src/modules/juce_audio_formats/format/juce_AudioFormat.h`で照合済み。**バージョンを上げるときは再照合すること**
 - プロジェクトの置き場所: `~/Music/daw/<プロジェクト名>/`（project.json＋`clip-NNN.wav`）
-- **project.jsonを画面を通さずに読み書きする前に [docs/project-format.md](docs/project-format.md) を読む**（キーごとの単位・値域・暗黙の決まり。範囲外の値はエラーにならず黙って丸められる）。`Project::save` / `load`・`Source/shared/*Params.h`の値域や既定値を変えたら、このファイルも同じコミットで直す
+- **project.jsonを画面を通さずに読み書きする前に [docs/project-format.md](docs/project-format.md) を読む**（キーごとの単位・値域・暗黙の決まり。範囲外の値はエラーにならず黙って丸められる）。`Project::save` / `load`・`Source/shared/*Params.h`の値域や既定値を変えたら、このファイルも同じコミットで直す。書き換えた結果は`mise run cli -- measure`（[docs/cli.md](docs/cli.md)）で測り直して確かめる
 - 録音フォーマット: モノラル24bit WAV。サンプルレートはデバイスに追従し project.json に記録
 - アプリログ: `~/Library/Logs/daw/`（セッションごと1ファイル）。不具合調査・動作確認の裏取りはまずここを見る（`shared/Log.h`。オーディオスレッドからは呼ばない）
 - **リリース状況の真実の源はリモート**。このリポジトリは複数マシン・複数クローンで並行開発しており、別クローンからリリースされることがある。ローカルのタグやCMakeListsのバージョンでリリース済みかを判断しない（`git fetch origin --tags` と `gh release list --repo nyshk97/daw-releases` で確認する）

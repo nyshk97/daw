@@ -64,6 +64,9 @@ bool attachRenderResult (Project& project, double sampleRate,
 // 失敗で新しい要求を潰さない）の要求値・要求ドメインを実効ドメインへ戻す。実効が無ければ
 // 0 / 1.0 / 自範囲の無加工へ。戻り値: 1つ以上巻き戻したか（= モデル変更なので dirty 化が要る）
 bool rollbackFailedRequest (Project& project, double sampleRate, const RenderFingerprint& failed);
+// 再計算を待っているクリップ（要求≠実効）の表示用ラベル（"トラック名 / クリップ名"）。空 = 待っていない。
+// 画面なしの書き出し（daw_cli）と dev版の --bounce が「済んでから書き出す」判定に使う
+juce::StringArray pendingRenderLabels (const Project& project, double sampleRate);
 
 // 要求値の受付（UIの吹き出しから呼ぶ。判断ロジックを ui/ に書かないための置き場所）。
 // 安全限界へクランプして受理し、値が実際に変わったらレンダードメインをクリップ自身の範囲へ

@@ -435,6 +435,8 @@ macのpeerは**⌘押下時に `textCharacter` を0にする**（`juce_NSViewCom
 - **出力は2バス計4ch**: DLSは `getTotalNumOutputChannels() == 4`（ステレオ×2バス）を報告し、`disableNonMainBuses()` でも減らない。`processBlock` に渡すバッファのチャンネル数が足りないと `getWritePointer` のチャンネル範囲assertを踏む。**全チャンネル分のバッファを渡し、ミックスにはメインバスのch0/1だけを使う**
 - **プログラムチェンジは公開前に適用**: 生成直後（他スレッドから見えるようになる前）ならメッセージスレッドから `processBlock` を直接1回呼んでプログラムチェンジを流せる。楽器変更は既存インスタンスへのイベント送信でなくインスタンス差し替えにすると、発音中ノートの後始末（All Notes Off）そのものが不要になる
 - **AUの寿命はスナップショットの `shared_ptr` 共有で守る**: `ClipPlayback::audio` と同じパターン。オーディオスレッドは snapshot 内の参照を辿るだけ（shared_ptrのコピーはしない）。参照カウントの増減（構築・破棄）は必ずメッセージスレッド側（`buildSnapshot` / `deleteRetired`）で起きる
+- **AUの破棄はメッセージスレッドでの後片付けを待つ。コンソールアプリでワーカーに最後の参照を手放させると止まる**: `AudioUnitPluginInstance`のデストラクタはメッセージスレッドへ処理を投げて`WaitableEvent`で待つ（`juce_AudioUnitPluginFormat.mm:889`）。アプリはメッセージループが回っているので、`BounceRenderer`のワーカーがRequestごと音源を手放しても終わる。**daw_cliのようにメッセージループを回さず`sleep`でポーリングしていると、ワーカーが永久に待つ**（症状: 書き出しの最後で無言のまま止まる。`sample <pid>`で`~AudioUnitPluginInstance` → `WaitableEvent::wait`が見える）。呼び出し側で音源の`shared_ptr`を持っておき、ワーカーの終了後にメインスレッドで手放す（`HeadlessRender::renderAll`）。テストが同じ書き方で止まらないのは、テスト側も参照を持っているため
+- **DLSMusicDeviceは同じプロセス内のほかのインスタンスの有無で出力が変わる**: 同じ設定・同じノートでも、ほかのDLSインスタンスがあるかどうかで波形が -55dB程度ずれる（Kickを単独で書き出したときとKeysと一緒のときで、Kickだけのステムが最大 -69dBFSずれた。2026-11-16）。同じプロセス・同じ構成なら毎回同じ音になる。**アプリ（再生用のインスタンスも持つ）とdaw_cli（書き出し用だけ）では、GM音源のトラックがビット一致しない**。GM音源を通らない経路（オーディオ・サンプル音源・FX・センド・Limiter）はビット一致するので、アプリとCLIの一致の確認はそちらで見て、GM音源を含むものは「差が -60dBFS以下でLUFS・トゥルーピークが一致」で見る
 
 ### ログとクラッシュ処理の落とし穴
 

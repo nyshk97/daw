@@ -220,6 +220,39 @@ void MasterMeterAggregator::rebuildFeed()
     current = feed;
 }
 
+OfflineScanner::OfflineScanner (double sampleRate, int channels)
+    : numChannels (juce::jlimit (1, 2, channels))
+{
+    kWeightingCoefficients (sampleRate, shelf, highpass);
+    truePeak.reset();
+}
+
+void OfflineScanner::process (const juce::AudioBuffer<float>& buffer, int startSample, int numSamples,
+                              double* powersOut)
+{
+    const int chans = juce::jmin (numChannels, buffer.getNumChannels());
+    for (int i = 0; i < numSamples; ++i)
+    {
+        double power = 0.0;
+        for (int ch = 0; ch < chans; ++ch)
+        {
+            const float x = buffer.getSample (ch, startSample + i);
+            const float weighted = highpass.processSample (ch, shelf.processSample (ch, x));
+            power += (double) weighted * weighted;
+            maxTruePeak = juce::jmax (maxTruePeak, truePeak.processSample (ch, x));
+        }
+        if (powersOut != nullptr)
+            powersOut[i] = power;
+    }
+}
+
+float OfflineScanner::finish()
+{
+    for (int ch = 0; ch < numChannels; ++ch)
+        maxTruePeak = juce::jmax (maxTruePeak, truePeak.flush (ch));
+    return maxTruePeak;
+}
+
 bool measureFile (const juce::File& file, double& integratedLufsOut, double& truePeakDbOut)
 {
     juce::AudioFormatManager manager;
@@ -232,33 +265,25 @@ bool measureFile (const juce::File& file, double& integratedLufsOut, double& tru
     const double sr = reader->sampleRate;
     const int subBlockLen = (int) std::lround (subBlockSeconds * sr);
 
-    Biquad shelf, highpass;
-    kWeightingCoefficients (sr, shelf, highpass);
-    TruePeakDetector truePeak;
-    truePeak.reset();
+    OfflineScanner scanner (sr, numChannels);
 
     std::vector<float> subPowers;
     double blockSumSq = 0.0;
     int blockCount = 0;
-    float maxTp = 0.0f;
 
     constexpr int readBlock = 8192;
     juce::AudioBuffer<float> buffer (numChannels, readBlock);
+    std::vector<double> powers ((size_t) readBlock);
     for (juce::int64 pos = 0; pos < reader->lengthInSamples; pos += readBlock)
     {
         const int n = (int) juce::jmin ((juce::int64) readBlock, reader->lengthInSamples - pos);
         if (! reader->read (&buffer, 0, n, pos, true, true))
             return false;
 
+        scanner.process (buffer, 0, n, powers.data());
         for (int i = 0; i < n; ++i)
         {
-            for (int ch = 0; ch < numChannels; ++ch)
-            {
-                const float x = buffer.getSample (ch, i);
-                const float weighted = highpass.processSample (ch, shelf.processSample (ch, x));
-                blockSumSq += (double) weighted * weighted;
-                maxTp = juce::jmax (maxTp, truePeak.processSample (ch, x));
-            }
+            blockSumSq += powers[(size_t) i];
             if (++blockCount == subBlockLen)
             {
                 subPowers.push_back ((float) (blockSumSq / subBlockLen));
@@ -267,8 +292,7 @@ bool measureFile (const juce::File& file, double& integratedLufsOut, double& tru
             }
         }
     }
-    for (int ch = 0; ch < numChannels; ++ch)
-        maxTp = juce::jmax (maxTp, truePeak.flush (ch));
+    const float maxTp = scanner.finish();
 
     const auto integrated = computeIntegratedLufs (subPowers);
     integratedLufsOut = integrated.value_or (-120.0);

@@ -63,6 +63,40 @@ public:
         // 落ちていた）ため、本番（buildItemRender / MainComponent::startBounce）も
         // テストも必ずこれを通す
         void loadFxFrom (const TrackParams& params);
+
+        // 出自（ステムの命名・測定結果の対応づけ用。レンダリングには使わない）。
+        // projectIndex は Project::tracks での並び（0始まり。鳴らないトラックも数える）
+        int projectIndex = -1;
+        juce::uint64 trackId = 0;
+        juce::String name;
+    };
+
+    // 追加の出力（画面なしの書き出し・測定＝daw_cli 用。アプリの⌘B/⌘Eは使わない＝空のまま）。
+    // master と同じ1回のレンダリング・同じブロック境界で書く。長さ・余韻の打ち切り・上限の閉じる
+    // フェードは master の判定に揃える。Limiter を通らないので先頭を捨てない＝全ファイルの時刻が
+    // master と揃う。どれも 32bit float で縮めない（Masterの前の信号は 1.0 を超えうるので、
+    // 縮めるとファイルごとの縮み方が違って相対レベルが崩れる）。
+    // plan: docs/plans/2026-11-16-0907-headless-render-measure.md
+    struct ExtraOutputs
+    {
+        juce::File masterFloat;             // master の縮める前（パス1の float をそのまま残す）。空 = 残さない
+        juce::File preMaster;               // Masterゲイン・Limiter・曲末フェードの前（全トラック＋全バスの返し）
+        std::vector<juce::File> trackDry;   // tracks と同じ並び。そのトラックがミックスへ足した分（センドを含まない）。空 = 書かない
+        juce::File busReturn[numSendBuses]; // バスFX後 × バスgain（ミュート中は無音）。空 = 書かない
+        bool recordLimiterBlocks = false;   // Result::limiterBlocks を記録するか
+
+        bool anyStem() const
+        {
+            if (preMaster != juce::File())
+                return true;
+            for (const auto& f : trackDry)
+                if (f != juce::File())
+                    return true;
+            for (const auto& f : busReturn)
+                if (f != juce::File())
+                    return true;
+            return false;
+        }
     };
 
     struct Request
@@ -72,6 +106,7 @@ public:
         double bpm = 120.0;
         juce::int64 startSample = 0; // レンダリング範囲。通常は 0〜曲末、サイクルON時はその範囲
         juce::int64 endSample = 0;
+        ExtraOutputs extras;         // daw_cli だけが使う（上のコメント参照）
         bool wantTail = false;       // 余韻テールを付けるか（判定は resolveWantTail /
                                      // trackWantsTail に一元化。サイクル・曲末フェード・
                                      // ⌘Eの厳密長書き出しでは呼び出し側が false に落とす）
@@ -158,6 +193,18 @@ public:
         bool loudnessMeasured = false;
         double integratedLufs = 0.0;
         double truePeakDb = 0.0;
+
+        // Limiter の処理ブロックごとの記録（extras.recordLimiterBlocks のときだけ）。
+        // fileStart は書き出したファイル上の位置（Limiter の遅延 L ぶん手前へずらした位置。
+        // 先頭ブロックは負になりうる）。集計（最大・平均・範囲の切り出し）は MixMeasure 側で行う
+        struct LimiterBlock
+        {
+            juce::int64 fileStart = 0;
+            int length = 0;
+            float grDb = 0.0f; // 正の減衰量 dB
+        };
+        std::vector<LimiterBlock> limiterBlocks;
+        juce::int64 extraSamplesWritten = 0; // 追加の出力1本あたりの長さ（master の長さと一致する）
     };
 
     BounceRenderer() : juce::Thread ("Bounce Renderer") {}
@@ -227,10 +274,21 @@ private:
 
     // 素通しバス（busGain/busMute適用）をmixへ合流 → Masterゲイン → Limiter →
     // 曲末フェード（RTのprocessと同じ順序。フェードはLimiter後・遅延後の位置 absPos-L で評価）
-    // absPos = このブロックの絶対サンプル位置
+    // absPos = このブロックの絶対サンプル位置。captureExtras = 追加の出力（バスの返し・preMaster）を
+    // このブロックの分だけ控える（Limiter flush ブロックでは控えない＝追加の出力は遅延が無いので足りている）
     void mixBusesAndMaster (juce::AudioBuffer<float>& mix,
                             std::vector<juce::AudioBuffer<float>>& busMix, int numSamples,
-                            juce::int64 absPos);
+                            juce::int64 absPos, bool captureExtras = true);
+
+    // ---- 追加の出力（extras）----
+    bool openExtraWriters();  // パス1の前。false = 作成失敗（errorMessage 設定済み）
+    void closeExtraWriters(); // パス1の後（flush）
+    void deleteExtraFiles();  // 失敗・キャンセル時
+    // トラック ti の処理直前に mix を控える / 処理直後に差分（そのトラックが足した分）を控える
+    void beginTrackCapture (size_t ti, const juce::AudioBuffer<float>& mix, int numSamples);
+    void endTrackCapture (size_t ti, const juce::AudioBuffer<float>& mix, int numSamples);
+    // 控えた1ブロックぶんを、ゲインランプ g0→g1（上限の閉じるフェード。通常は 1→1）を掛けて書く
+    bool writeExtras (int numSamples, float g0, float g1);
 
     // Limiterの遅延吸収付き書き込み: 先頭 limiterHeadRemaining サンプルを捨ててから書く。
     // false = IO失敗（errorMessage・renderFailedは設定済み）
@@ -256,6 +314,18 @@ private:
     float runningPeak = 0.0f;
     juce::int64 samplesWritten = 0;
     bool renderFailed = false; // パスがfalseを返した理由の区別（true=IO失敗 / false=キャンセル）
+
+    // 追加の出力の書き手とブロック単位の控え（extras が空なら何も確保しない）
+    struct ExtraWriter
+    {
+        std::unique_ptr<juce::AudioFormatWriter> writer;
+        juce::AudioBuffer<float> block; // 1ブロックぶんの控え
+    };
+    std::vector<ExtraWriter> trackDryWriters;  // request.tracks と同じ並び（書かないトラックは writer が空）
+    ExtraWriter busReturnWriters[numSendBuses];
+    ExtraWriter preMasterWriter;
+    juce::AudioBuffer<float> trackCaptureBefore; // beginTrackCapture で控えた mix
+    bool extrasActive = false;
 
     JUCE_DECLARE_NON_COPYABLE (BounceRenderer)
 };

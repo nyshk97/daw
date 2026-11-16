@@ -130,27 +130,16 @@ endif()
 set(DAW_PLIST_TO_MERGE
     "<plist><dict>${_daw_sparkle_feed}<key>SUPublicEDKey</key><string>${DAW_SPARKLE_PUBLIC_KEY}</string><key>SUEnableAutomaticChecks</key><false/></dict></plist>")
 
-juce_add_gui_app(daw
-    PRODUCT_NAME "${DAW_PRODUCT_NAME}"
-    BUNDLE_ID "${DAW_BUNDLE_ID}"
-    # フルブリード画像（macOS 26以降はシステム側が角丸マスク・影を付与する）。
-    # 再生成は Assets/make_icon.swift を参照（dev 版は --dev フラグ）
-    ICON_BIG "${DAW_ICON}"
-    MICROPHONE_PERMISSION_ENABLED TRUE
-    MICROPHONE_PERMISSION_TEXT "録音のためにマイク入力を使用します"
-    PLIST_TO_MERGE "${DAW_PLIST_TO_MERGE}"
-)
-
-target_sources(daw PRIVATE
-    Source/Main.cpp
-    Source/mac/AboutPanel.mm
-    Source/mac/TitleBarStyle.mm
-    Source/mac/SparkleBridge.mm
+# UI以外の共通ソース（audio/・shared/）。daw・daw_tests・daw_cli が同じ一覧を参照する
+# （一覧を複製すると、新しいソースの足し忘れでリンクエラーになるか、片方だけ古い音のまま残る）
+set(DAW_CORE_SOURCES
     Source/audio/AudioImporter.cpp
     Source/audio/AudioFilePreview.cpp
     Source/audio/BounceRenderer.cpp
+    Source/audio/BounceRequestBuilder.cpp
     Source/audio/BufferAudition.cpp
     Source/audio/ClipStretcher.cpp
+    Source/audio/HeadlessRender.cpp
     Source/audio/PitchAnalyzer.cpp
     Source/audio/PitchAnalysisWorker.cpp
     Source/audio/VocalResynth.cpp
@@ -174,6 +163,7 @@ target_sources(daw PRIVATE
     Source/shared/Log.cpp
     Source/shared/LoudnessMeter.cpp
     Source/shared/MidiImport.cpp
+    Source/shared/MixMeasure.cpp
     Source/shared/PitchCorrection.cpp
     Source/shared/PitchCurve.cpp
     Source/shared/PitchNotes.cpp
@@ -184,6 +174,25 @@ target_sources(daw PRIVATE
     Source/shared/SpawnedProcess.cpp
     Source/shared/SpectrumAnalyzer.cpp
     Source/shared/SynthBank.cpp
+)
+
+juce_add_gui_app(daw
+    PRODUCT_NAME "${DAW_PRODUCT_NAME}"
+    BUNDLE_ID "${DAW_BUNDLE_ID}"
+    # フルブリード画像（macOS 26以降はシステム側が角丸マスク・影を付与する）。
+    # 再生成は Assets/make_icon.swift を参照（dev 版は --dev フラグ）
+    ICON_BIG "${DAW_ICON}"
+    MICROPHONE_PERMISSION_ENABLED TRUE
+    MICROPHONE_PERMISSION_TEXT "録音のためにマイク入力を使用します"
+    PLIST_TO_MERGE "${DAW_PLIST_TO_MERGE}"
+)
+
+target_sources(daw PRIVATE
+    Source/Main.cpp
+    Source/mac/AboutPanel.mm
+    Source/mac/TitleBarStyle.mm
+    Source/mac/SparkleBridge.mm
+    ${DAW_CORE_SOURCES}
     Source/ui/CompEditorView.cpp
     Source/ui/DelayEditorView.cpp
     Source/ui/EqEditorView.cpp
@@ -341,44 +350,7 @@ juce_add_console_app(daw_tests PRODUCT_NAME "daw_tests")
 
 target_sources(daw_tests PRIVATE
     Tests/TestsMain.cpp
-    Source/audio/AudioImporter.cpp
-    Source/audio/AudioFilePreview.cpp
-    Source/audio/BounceRenderer.cpp
-    Source/audio/BufferAudition.cpp
-    Source/audio/ClipStretcher.cpp
-    Source/audio/PitchAnalyzer.cpp
-    Source/audio/PitchAnalysisWorker.cpp
-    Source/audio/VocalResynth.cpp
-    Source/audio/VocalNoteAudition.cpp
-    Source/audio/RenderCache.cpp
-    Source/audio/BusDelay.cpp
-    Source/audio/BusReverb.cpp
-    Source/audio/MasterLimiter.cpp
-    Source/audio/PlaybackEngine.cpp
-    Source/audio/Recorder.cpp
-    Source/audio/ReferenceAnalyzer.cpp
-    Source/audio/ReferenceReportGenerator.cpp
-    Source/audio/SamplerEngine.cpp
-    Source/audio/TrackComp.cpp
-    Source/audio/TrackEq.cpp
-    Source/audio/TrackLofi.cpp
-    Source/audio/TrackSaturator.cpp
-    Source/audio/UrlDownloader.cpp
-    Source/shared/ClipDomains.cpp
-    Source/shared/GachaSession.cpp
-    Source/shared/Log.cpp
-    Source/shared/LoudnessMeter.cpp
-    Source/shared/MidiImport.cpp
-    Source/shared/PitchCorrection.cpp
-    Source/shared/PitchCurve.cpp
-    Source/shared/PitchNotes.cpp
-    Source/shared/TimeMap.cpp
-    Source/shared/Project.cpp
-    Source/shared/ReferenceAlign.cpp
-    Source/shared/ReferenceExport.cpp
-    Source/shared/SpawnedProcess.cpp
-    Source/shared/SpectrumAnalyzer.cpp
-    Source/shared/SynthBank.cpp
+    ${DAW_CORE_SOURCES}
 )
 
 target_include_directories(daw_tests PRIVATE Source)
@@ -402,6 +374,36 @@ target_link_libraries(daw_tests
 )
 
 add_test(NAME daw_tests COMMAND daw_tests)
+
+# ---- daw_cli（画面なしの書き出し・測定。AIが project.json を書き換えて確かめる用）----
+# plan: docs/plans/2026-11-16-0907-headless-render-measure.md / 使い方: docs/cli.md
+# ソース・定義・リンクは daw_tests と揃える（同じ部品で鳴らす＝アプリの⌘Bと同じ音）
+juce_add_console_app(daw_cli PRODUCT_NAME "daw_cli")
+
+target_sources(daw_cli PRIVATE
+    Source/cli/CliMain.cpp
+    ${DAW_CORE_SOURCES}
+)
+
+target_include_directories(daw_cli PRIVATE Source)
+target_include_directories(daw_cli SYSTEM PRIVATE ${DAW_STRETCH_INCLUDE_DIRS} ${DAW_WORLD_INCLUDE_DIR})
+target_sources(daw_cli PRIVATE ${DAW_WORLD_SOURCES})
+
+target_compile_definitions(daw_cli PRIVATE
+    JUCE_WEB_BROWSER=0
+    JUCE_USE_CURL=0
+    JUCE_PLUGINHOST_AU=1
+)
+
+target_link_libraries(daw_cli
+    PRIVATE
+        juce::juce_audio_utils
+        juce::juce_audio_processors
+        juce::juce_dsp
+    PUBLIC
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags
+)
 
 # ---- Salva（レコード/ローカル音源のサンプリング素材化アプリ。apps/salva/CLAUDE.md参照）----
 # JUCE・codesign identity の解決後に読み込む（サブディレクトリ側が両方を使う）

@@ -244,3 +244,13 @@ double ClipDomains::ratioForBars (double bars, double barLengthSamples,
         return 1.0;
     return ClipStretchLimits::clampRatio (bars * barLengthSamples / (double) sourceLengthSamples);
 }
+
+juce::StringArray ClipDomains::pendingRenderLabels (const Project& project, double sampleRate)
+{
+    juce::StringArray labels;
+    for (const auto& track : project.tracks)
+        for (const auto& clip : track.clips)
+            if (clip.renderPending (sampleRate))
+                labels.add (track.name + " / " + (clip.name.isNotEmpty() ? clip.name : clip.fileName));
+    return labels;
+}

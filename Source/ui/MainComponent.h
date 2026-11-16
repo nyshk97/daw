@@ -106,8 +106,11 @@ public:
     void debugOpenLofiDetail();    // FXパネル＋Lo-fiエディタを開く（選択トラック）
     // 検証用: 選択トラックのCompを設定する（--comp-editor と組み合わせて書き出し検証に使う）
     void debugSetCompParams (bool enabled, const Comp::Values& values);
-    // 検証用: FileChooserを迂回して書き出しを開始する（--bounce <path>）
+    // 検証用: FileChooserを迂回して書き出しを開始する（--bounce <path>）。移調・伸縮・ピッチ補正の
+    // 再計算が済むまで待ってから書き出す（読込直後は原音素通しで始まるため、待たないと書き出しが
+    // 加工後になるか原音になるかが処理の速さで決まる）。起動から（--bounce が始まる前を含めて）失敗が1件でもあれば書き出さずに中止する
     void debugStartBounce (const juce::File& target);
+    void debugPollBounce (const juce::File& target, double startMs, int failuresAtStart);
     void debugStartPlayback();
     // 検証用（ピッチ補正。MainComponentPitch.cpp）: --pitch-editor <track> <clip> でエディタを開き、
     // --pitch-action <name> を解析完了後に実行（アクション一覧は VERIFY.md「ボーカルのピッチ補正」）、
@@ -368,6 +371,7 @@ private:
     // 移調・伸縮のバックグラウンドレンダラー＋キャッシュ。project より後に宣言する
     //（破棄は逆順 = renderCache が先に止まり、ワーカー完了通知が破棄後の project に触れない）
     RenderCache renderCache;
+    int renderFailureCount = 0; // 再計算の失敗の通算回数（dev版の --bounce が待っている間の失敗を検知する）
     PreviewFifo previewFifo;
     AnalyzerTap analyzerTap; // EQエディタのスペクトラム用タップ（engineより先に構築・後に破棄）
     MasterMeterRing masterMeterRing; // Masterメーターの十分統計量リング（engineより先に構築・後に破棄）

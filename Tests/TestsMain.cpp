@@ -39,6 +39,9 @@ void operator delete[] (void* p, std::size_t) noexcept { std::free (p); }
 #include "audio/AudioImporter.h"
 #include "audio/AudioFilePreview.h"
 #include "audio/BounceRenderer.h"
+#include "audio/BounceRequestBuilder.h"
+#include "audio/HeadlessRender.h"
+#include "shared/MixMeasure.h"
 #include "audio/ClipStretcher.h"
 #include "audio/PitchAnalyzer.h"
 #include "audio/PitchAnalysisWorker.h"
@@ -16249,6 +16252,427 @@ void testUndoAbandonLast()
 
 } // namespace
 
+
+// ==== 画面なしの書き出し・測定（daw_cli）。plan: docs/plans/2026-11-16-0907-headless-render-measure.md ====
+
+namespace
+{
+std::shared_ptr<juce::AudioBuffer<float>> makeTone (int channels, int length, float freqHz, float amp, double sr)
+{
+    auto buffer = std::make_shared<juce::AudioBuffer<float>> (channels, length);
+    for (int ch = 0; ch < channels; ++ch)
+        for (int i = 0; i < length; ++i)
+            buffer->setSample (ch, i, amp * std::sin (juce::MathConstants<float>::twoPi * freqHz
+                                                      * (float) i / (float) sr + 0.3f * (float) ch));
+    return buffer;
+}
+
+bool readWavForTest (const juce::File& file, juce::AudioBuffer<float>& out)
+{
+    juce::AudioFormatManager manager;
+    manager.registerBasicFormats();
+    std::unique_ptr<juce::AudioFormatReader> reader (manager.createReaderFor (file));
+    if (reader == nullptr)
+        return false;
+    out.setSize ((int) reader->numChannels, (int) reader->lengthInSamples);
+    return reader->read (&out, 0, (int) reader->lengthInSamples, 0, true, true);
+}
+
+// ⌘B の組み立て（アプリと daw_cli の共通入口）: mute/solo・空・サイクル・曲末フェード
+void testBounceRequestBuilder()
+{
+    beginTest ("BounceRequestBuilder buildFullMix");
+    constexpr double sr = 48000.0;
+    auto makeProject = []
+    {
+        auto project = std::make_unique<Project>();
+        project->sampleRate = sr;
+        project->bpm = 120.0;
+        for (int i = 0; i < 2; ++i)
+        {
+            Track track;
+            track.id = (juce::uint64) (10 + i);
+            track.name = i == 0 ? "A" : "B";
+            Clip clip;
+            clip.audio = makeTone (1, 48000, 220.0f, 0.3f, sr);
+            clip.startSample = i * 24000;
+            clip.lengthSamples = 48000;
+            track.clips.push_back (std::move (clip));
+            project->tracks.push_back (std::move (track));
+        }
+        return project;
+    };
+    SynthBank bank;
+
+    {
+        auto project = makeProject();
+        BounceRenderer::Request request;
+        juce::String error;
+        const auto st = BounceRequestBuilder::buildFullMix (*project, bank, sr, 120.0, {}, request, error);
+        expect (st == BounceRequestBuilder::Status::ok, "ok で組み立てられること");
+        expect (request.tracks.size() == 2, "鳴っているトラックが2本入ること");
+        expect (request.startSample == 0 && request.endSample == 72000, "範囲は曲頭〜最後のクリップの終わり");
+        expect (request.tracks.size() == 2 && request.tracks[1].projectIndex == 1 && request.tracks[1].trackId == 11
+                    && request.tracks[1].name == "B",
+                "出自（並び・id・名前）が入ること");
+    }
+    {
+        auto project = makeProject();
+        project->tracks[1].params->solo.store (true);
+        BounceRenderer::Request request;
+        juce::String error;
+        BounceRequestBuilder::buildFullMix (*project, bank, sr, 120.0, {}, request, error);
+        expect (request.tracks.size() == 1 && request.tracks[0].projectIndex == 1,
+                "solo のトラックだけが入り、並びはプロジェクト全体のまま");
+    }
+    {
+        auto project = makeProject();
+        for (auto& track : project->tracks)
+            track.params->mute.store (true);
+        BounceRenderer::Request request;
+        juce::String error;
+        expect (BounceRequestBuilder::buildFullMix (*project, bank, sr, 120.0, {}, request, error)
+                    == BounceRequestBuilder::Status::allSilent,
+                "全部ミュートなら allSilent");
+    }
+    {
+        Project empty;
+        empty.sampleRate = sr;
+        BounceRenderer::Request request;
+        juce::String error;
+        expect (BounceRequestBuilder::buildFullMix (empty, bank, sr, 120.0, {}, request, error)
+                    == BounceRequestBuilder::Status::noContent,
+                "トラックが無ければ noContent");
+    }
+    {
+        // ノートの無いリージョンだけのMIDIトラック: リージョンの終わりまで無音で書き出す（既存の⌘Bの仕様）。
+        // ノートが無いので音源は作らない（AU を立てずに済む）
+        Project project;
+        project.sampleRate = sr;
+        Track track;
+        track.type = TrackType::midi;
+        MidiRegion region;
+        region.lengthPpq = Ppq::ticksPerBar; // 120BPM・48kHz で 96000 サンプル
+        track.midiRegions.push_back (region);
+        project.tracks.push_back (std::move (track));
+        BounceRenderer::Request request;
+        juce::String error;
+        const auto st = BounceRequestBuilder::buildFullMix (project, bank, sr, 120.0, {}, request, error);
+        expect (st == BounceRequestBuilder::Status::ok && request.tracks.empty() && request.endSample == 96000,
+                "ノートの無いリージョンは ok・トラック無し・終端はリージョンの終わり");
+    }
+    {
+        auto project = makeProject();
+        project->cycleEnabled = true;
+        project->cycleStartSixteenths = 2; // 120BPM・48kHz: 16分音符 = 6000サンプル
+        project->cycleEndSixteenths = 6;
+        BounceRenderer::Request honored, ignored;
+        juce::String error;
+        BounceRequestBuilder::buildFullMix (*project, bank, sr, 120.0, {}, honored, error);
+        BounceRequestBuilder::Options cli;
+        cli.honorCycle = false;
+        BounceRequestBuilder::buildFullMix (*project, bank, sr, 120.0, cli, ignored, error);
+        expect (honored.startSample == 12000 && honored.endSample == 36000 && ! honored.wantTail,
+                "アプリはサイクル範囲を書き出す");
+        expect (ignored.startSample == 0 && ignored.endSample == 72000, "daw_cli はサイクルを無視して曲全体");
+    }
+    {
+        auto project = makeProject();
+        project->fadeOutStartSixteenths = 4;
+        project->fadeOutEndSixteenths = 8;
+        BounceRenderer::Request request;
+        juce::String error;
+        BounceRequestBuilder::buildFullMix (*project, bank, sr, 120.0, {}, request, error);
+        expect (request.endSample == 48000 && ! request.wantTail, "曲末フェードの終端＝曲の終端");
+    }
+}
+
+// 追加の出力（ステム・返し・preMaster）: master は1ビットも変わらない／長さが揃う／
+// 全トラックのdry＋全バスの返し＝preMaster（余韻の部分も含めて）／Limiterの記録が取れる
+void testBounceExtraOutputs()
+{
+    beginTest ("BounceRenderer extra outputs");
+    constexpr double sr = 48000.0;
+    auto makeRequest = [&] (const juce::File& target)
+    {
+        BounceRenderer::Request request;
+        request.sampleRate = sr;
+        request.bpm = 100.0;
+        request.endSample = 60000;
+        request.targetFile = target;
+        request.limiter.gainDb = 9.0f; // Limiter を潰させる
+        {
+            BounceRenderer::TrackRender render;
+            render.gain = 0.8f;
+            render.sends[0] = 0.5f; // Reverb A
+            render.sends[2] = 0.4f; // Delay
+            render.eqEnabled = true;
+            render.eqBands[Eq::bell1].gainDb = 6.0f; // EQ の余韻（テール）を通す
+            auto audio = makeTone (1, 40000, 330.0f, 0.6f, sr);
+            render.clips.push_back ({ audio, 0, 0, 40000 });
+            request.tracks.push_back (std::move (render));
+        }
+        {
+            BounceRenderer::TrackRender render;
+            render.gain = 0.7f;
+            render.pan = 0.4f;
+            auto audio = makeTone (2, 30000, 110.0f, 0.5f, sr);
+            render.clips.push_back ({ audio, 20000, 0, 30000 });
+            request.tracks.push_back (std::move (render));
+        }
+        request.resolveWantTail();
+        return request;
+    };
+
+    const auto dir = makeTempDir();
+    const auto plainFile = dir.getChildFile ("plain.wav");
+    const auto withExtrasFile = dir.getChildFile ("extras.wav");
+
+    BounceRenderer::Result plainResult, extrasResult;
+    {
+        BounceRenderer renderer;
+        renderer.start (makeRequest (plainFile));
+        expect (waitForBounce (renderer), "追加の出力なしで完了すること");
+        plainResult = renderer.takeResult();
+    }
+    {
+        auto request = makeRequest (withExtrasFile);
+        request.extras.masterFloat = dir.getChildFile ("master-float.wav");
+        request.extras.preMaster = dir.getChildFile ("pre.wav");
+        request.extras.trackDry = { dir.getChildFile ("t0.wav"), dir.getChildFile ("t1.wav") };
+        for (int b = 0; b < numSendBuses; ++b)
+            request.extras.busReturn[b] = dir.getChildFile ("bus" + juce::String (b) + ".wav");
+        request.extras.recordLimiterBlocks = true;
+        BounceRenderer renderer;
+        renderer.start (std::move (request));
+        expect (waitForBounce (renderer), "追加の出力ありで完了すること");
+        extrasResult = renderer.takeResult();
+    }
+    expect (plainResult.status == BounceRenderer::Status::success
+                && extrasResult.status == BounceRenderer::Status::success,
+            "どちらも success");
+
+    juce::MemoryBlock a, b;
+    plainFile.loadFileAsData (a);
+    withExtrasFile.loadFileAsData (b);
+    expect (a.getSize() > 0 && a == b, "追加の出力を書いても master は1ビットも変わらない");
+    expect (extrasResult.extraSamplesWritten == extrasResult.writtenSamples,
+            "追加の出力の長さが master と同じ");
+    expect (extrasResult.writtenSamples > 60000, "余韻（テール）まで書かれている＝境界を通っている");
+
+    juce::AudioBuffer<float> pre, t0, t1, masterFloat;
+    expect (readWavForTest (dir.getChildFile ("pre.wav"), pre) && readWavForTest (dir.getChildFile ("t0.wav"), t0)
+                && readWavForTest (dir.getChildFile ("t1.wav"), t1)
+                && readWavForTest (dir.getChildFile ("master-float.wav"), masterFloat),
+            "追加の出力を読めること");
+    expect (masterFloat.getNumSamples() == (int) extrasResult.writtenSamples, "master の float も同じ長さ");
+    float maxDiff = 0.0f, maxPre = 0.0f;
+    // 全トラックのdryと全バスの返し（別ファイル）を足して preMaster と比べる
+    juce::AudioBuffer<float> sum (2, pre.getNumSamples());
+    sum.clear();
+    for (const auto* stem : { &t0, &t1 })
+        for (int ch = 0; ch < 2; ++ch)
+            sum.addFrom (ch, 0, *stem, ch, 0, pre.getNumSamples());
+    for (int bus = 0; bus < numSendBuses; ++bus)
+    {
+        juce::AudioBuffer<float> ret;
+        expect (readWavForTest (dir.getChildFile ("bus" + juce::String (bus) + ".wav"), ret), "返しを読めること");
+        for (int ch = 0; ch < 2; ++ch)
+            sum.addFrom (ch, 0, ret, ch, 0, pre.getNumSamples());
+    }
+    float tailEnergy = 0.0f;
+    for (int ch = 0; ch < 2; ++ch)
+        for (int i = 0; i < pre.getNumSamples(); ++i)
+        {
+            maxDiff = juce::jmax (maxDiff, std::abs (sum.getSample (ch, i) - pre.getSample (ch, i)));
+            maxPre = juce::jmax (maxPre, std::abs (pre.getSample (ch, i)));
+            if (i >= 60000)
+                tailEnergy += std::abs (pre.getSample (ch, i));
+        }
+    std::cout << "  extras: length=" << extrasResult.writtenSamples << " maxPre=" << maxPre
+              << " maxDiff(sum-pre)=" << maxDiff << " tailAbsSum=" << tailEnergy << std::endl;
+    expect (maxPre > 0.1f, "preMaster に音が入っている");
+    expect (tailEnergy > 0.0f, "余韻の区間にも音がある（和の比較が余韻まで届いている）");
+    expect (maxDiff < 1.0e-5f, "全トラックのdry＋全バスの返し＝preMaster（1e-5以内）");
+
+    float maxGr = 0.0f;
+    for (const auto& block : extrasResult.limiterBlocks)
+        maxGr = juce::jmax (maxGr, block.grDb);
+    expect (! extrasResult.limiterBlocks.empty() && maxGr > 1.0f, "Limiter のブロックごとの潰し量が記録される");
+    expect (! extrasResult.limiterBlocks.empty() && extrasResult.limiterBlocks.front().fileStart < 0,
+            "先頭ブロックはLimiterの遅延ぶん手前（負の位置）から始まる");
+    dir.deleteRecursively();
+}
+
+// 測定の物差し: EBU Test 1・帯域の絶対値・帯域の振り分け・相関・無音・Limiterの集計
+void testMixMeasure()
+{
+    beginTest ("MixMeasure");
+    constexpr double sr = 48000.0;
+    auto stereoSine = [&] (float freq, float amp, int seconds, bool invertRight)
+    {
+        juce::AudioBuffer<float> buffer (2, (int) sr * seconds);
+        for (int i = 0; i < buffer.getNumSamples(); ++i)
+        {
+            const float v = amp * std::sin (juce::MathConstants<float>::twoPi * freq * (float) i / (float) sr);
+            buffer.setSample (0, i, v);
+            buffer.setSample (1, i, invertRight ? -v : v);
+        }
+        return buffer;
+    };
+
+    {
+        // EBU Tech 3341 Test 1: 1kHz・各chピーク -23dBFS → -23.0 LUFS
+        auto buffer = stereoSine (1000.0f, juce::Decibels::decibelsToGain (-23.0f), 20, false);
+        MixMeasure::Analyzer analyzer (buffer, sr);
+        const auto levels = analyzer.levels (0, analyzer.length(), true);
+        std::cout << "  ebu1 lufs=" << levels.lufs.value_or (-999) << std::endl;
+        expect (levels.lufs.has_value() && std::abs (*levels.lufs - (-23.0)) < 0.1, "EBU Test 1: -23.0 ±0.1 LUFS");
+        expect (levels.shortTermMaxLufs.has_value() && std::abs (*levels.shortTermMaxLufs - (-23.0)) < 0.1,
+                "定常信号の短期最大も -23.0");
+    }
+    {
+        // 帯域の絶対値: フルスケールの1kHz正弦（平均二乗0.5）→ mid が -3.01dB
+        auto buffer = stereoSine (1000.0f, 1.0f, 10, false);
+        MixMeasure::Analyzer analyzer (buffer, sr);
+        const auto levels = analyzer.levels (0, analyzer.length(), true);
+        const auto mid = levels.bandsDb[3];
+        std::cout << "  fullscale 1k mid=" << mid.value_or (-999) << std::endl;
+        expect (mid.has_value() && std::abs (*mid - (-3.01)) < 0.1, "フルスケール1kHz → mid = -3.01 ±0.1 dB");
+        for (int b = 0; b < MixMeasure::numBands; ++b)
+            if (b != 3)
+                expect (! levels.bandsDb[b].has_value() || *levels.bandsDb[b] < *mid - 30.0, "他の帯域は30dB以上下");
+        expect (levels.correlation.has_value() && std::abs (*levels.correlation - 1.0) < 1.0e-6, "L=R → 相関 +1");
+        expect (levels.sideToMidDb.has_value() && *levels.sideToMidDb < -60.0, "L=R → side は mid よりずっと小さい");
+    }
+    {
+        auto buffer = stereoSine (100.0f, 0.5f, 10, true); // L = -R
+        MixMeasure::Analyzer analyzer (buffer, sr);
+        const auto levels = analyzer.levels (0, analyzer.length(), true);
+        int loudest = -1;
+        for (int b = 0; b < MixMeasure::numBands; ++b)
+            if (levels.bandsDb[b].has_value() && (loudest < 0 || *levels.bandsDb[b] > *levels.bandsDb[loudest]))
+                loudest = b;
+        expect (loudest == 1, "100Hz → low が最大");
+        for (int b = 0; b < MixMeasure::numBands; ++b)
+            if (b != 1 && levels.bandsDb[b].has_value())
+                expect (*levels.bandsDb[b] < *levels.bandsDb[1] - 30.0, "100Hz: 他の帯域は30dB以上下");
+        expect (levels.correlation.has_value() && std::abs (*levels.correlation + 1.0) < 1.0e-6, "L=-R → 相関 -1");
+        expect (levels.sideToMidDb.has_value() && *levels.sideToMidDb > 60.0, "L=-R → side が mid よりずっと大きい");
+    }
+    {
+        juce::AudioBuffer<float> silence (2, (int) sr * 5);
+        silence.clear();
+        MixMeasure::Analyzer analyzer (silence, sr);
+        const auto levels = analyzer.levels (0, analyzer.length(), true);
+        bool anyBand = false;
+        for (const auto& band : levels.bandsDb)
+            anyBand = anyBand || band.has_value();
+        expect (! levels.lufs && ! levels.truePeakDb && ! levels.correlation && ! anyBand, "無音 → 値は null");
+        const auto json = juce::JSON::toString (MixMeasure::toVar (levels, true), true);
+        expect (json.contains ("\"lufs\": null"), "null は JSON の null として書かれる");
+    }
+    {
+        // Limiter の集計: 最大は全ブロック、平均は音のあるブロックだけ。範囲で切り出せる
+        juce::AudioBuffer<float> buffer (2, 48000);
+        buffer.clear();
+        for (int ch = 0; ch < 2; ++ch)
+            for (int i = 0; i < 24000; ++i)
+                buffer.setSample (ch, i, 0.5f * std::sin (0.05f * (float) i));
+        MixMeasure::Analyzer analyzer (buffer, sr);
+        std::vector<MixMeasure::LimiterBlock> blocks;
+        // 音の終わり（24000）の直後は K-weighting の余韻がゲートを超えるので、無音とみなす側は
+        // 少し後ろ（30720〜）から始める。無音側の潰し量（6dB）は平均に入らない
+        for (int pos = 0; pos < 48000; pos += 1024)
+            blocks.push_back ({ pos, 1024, pos < 30720 ? 2.0f : 6.0f });
+        const auto all = analyzer.limiter (blocks, 0, 48000);
+        expect (all.has_value() && std::abs (all->maxDb - 6.0) < 1.0e-6, "最大は全ブロックから");
+        expect (all.has_value() && all->meanDb.has_value() && std::abs (*all->meanDb - 2.0) < 1.0e-6,
+                "平均は絶対ゲートを超えたブロックだけ");
+        const auto firstHalf = analyzer.limiter (blocks, 0, 20000);
+        expect (firstHalf.has_value() && std::abs (firstHalf->maxDb - 2.0) < 1.0e-6, "範囲に入るブロックだけで集計する");
+        expect (! analyzer.limiter ({}, 0, 48000).has_value(), "記録が無ければ null");
+    }
+}
+
+// セクション（拍単位の境界・pre・最後は曲末まで）と --section / --bars の解決
+void testHeadlessSectionsAndRanges()
+{
+    beginTest ("HeadlessRender sections and ranges");
+    constexpr double sr = 48000.0;
+    Project project;
+    project.bpm = 90.0; // 1拍 = 32000サンプル
+    const juce::int64 total = 50 * 32000;
+
+    expect (HeadlessRender::sections (project, sr, total).empty(), "マーカーが無ければセクションは空");
+    std::optional<HeadlessRender::Range> range;
+    juce::String error;
+    expect (! HeadlessRender::resolveRange (project, sr, total, "verse1", {}, range, error),
+            "マーカーが無いと --section は使えない");
+
+    SectionMarkers::set (project.markers, 4, SectionType::verse);  // 2小節目の頭
+    SectionMarkers::set (project.markers, 18, SectionType::hook);  // 5小節目の3拍目（小節の途中）
+    SectionMarkers::set (project.markers, 32, SectionType::verse); // 9小節目の頭
+    const auto list = HeadlessRender::sections (project, sr, total);
+    expect (list.size() == 4, "pre＋マーカー3つ");
+    if (list.size() == 4)
+    {
+        expect (list[0].name == "pre" && list[0].start == 0 && list[0].end == 128000, "最初のマーカーより前は pre");
+        expect (list[1].name == "verse1" && list[1].end == 576000, "verse1 は次のマーカーの手前まで");
+        expect (list[2].name == "hook" && list[2].start == 576000 && list[2].startBeats == 18,
+                "小節の途中のマーカーは拍単位で換算する");
+        expect (list[3].name == "verse2" && list[3].end == total, "最後のセクションは書き出しの終わりまで");
+    }
+
+    expect (HeadlessRender::resolveRange (project, sr, total, "HOOK", {}, range, error) && range.has_value()
+                && range->start == 576000 && range->end == 1024000,
+            "--section は大文字小文字を区別しない");
+    expect (! HeadlessRender::resolveRange (project, sr, total, "bridge", {}, range, error)
+                && error.contains ("verse1"),
+            "知らないセクション名はエラーで、使える名前を出す");
+    expect (HeadlessRender::resolveRange (project, sr, total, {}, "2-3", range, error) && range.has_value()
+                && range->start == 128000 && range->end == 384000,
+            "--bars 2-3 は2小節目の頭〜4小節目の頭");
+    expect (HeadlessRender::resolveRange (project, sr, total, {}, "12-40", range, error) && range.has_value()
+                && range->end == total,
+            "--bars の終わりは曲の終わりで丸める");
+    expect (! HeadlessRender::resolveRange (project, sr, total, {}, "20-30", range, error), "曲より後ろはエラー");
+    expect (! HeadlessRender::resolveRange (project, sr, total, {}, "3-2", range, error), "逆順はエラー");
+    expect (! HeadlessRender::resolveRange (project, sr, total, {}, "a-b", range, error), "数字でなければエラー");
+    expect (! HeadlessRender::resolveRange (project, sr, total, "hook", "1-2", range, error), "両方の指定はエラー");
+    expect (HeadlessRender::resolveRange (project, sr, total, {}, {}, range, error) && ! range.has_value(),
+            "どちらも無ければ範囲なし");
+}
+
+// 画面なしの再計算: 済むまで待ち、待ちの残りが無いこと（読込直後の原音素通しで書き出さない）
+void testHeadlessPrepareClipDomains()
+{
+    beginTest ("HeadlessRender prepareClipDomains");
+    constexpr double sr = 48000.0;
+    Project project;
+    project.sampleRate = sr;
+    Track track;
+    track.name = "Loop";
+    Clip clip;
+    clip.audio = makeTone (1, 24000, 440.0f, 0.4f, sr);
+    clip.fileName = "clip-001.wav";
+    clip.lengthSamples = 24000;
+    track.clips.push_back (clip);
+    project.tracks.push_back (std::move (track));
+    ClipDomains::reconcile (project, sr);
+    expect (ClipDomains::applyStretchRequest (project.tracks[0].clips[0], 2, 1.25), "要求を受理できること");
+    const auto before = ClipDomains::pendingRenderLabels (project, sr);
+    expect (before.size() == 1 && before[0] == "Loop / clip-001.wav", "再計算前は待ちが1件（トラック名 / クリップ名）");
+
+    juce::String error;
+    expect (HeadlessRender::prepareClipDomains (project, sr, 60000, error), "再計算が済むこと");
+    expect (ClipDomains::pendingRenderLabels (project, sr).isEmpty(), "済んだ後は待ちが残らない");
+    expect (project.tracks[0].clips[0].effectiveTransposeSemitones() == 2
+                && project.tracks[0].clips[0].renderedLengthSamples() == 30000,
+            "移調・伸縮が実際に掛かっている");
+}
+} // namespace
+
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI juceInit; // MessageManager 初期化（AUインスタンス化に必要）
@@ -16431,6 +16855,11 @@ int main (int argc, char** argv)
     testPitchEditorSession();
     testVocalNoteAudition();
     testUndoAbandonLast();
+    testBounceRequestBuilder();
+    testBounceExtraOutputs();
+    testMixMeasure();
+    testHeadlessSectionsAndRanges();
+    testHeadlessPrepareClipDomains();
 
 
     if (failureCount > 0)

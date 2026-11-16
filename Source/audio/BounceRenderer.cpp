@@ -149,6 +149,16 @@ BounceRenderer::Status BounceRenderer::renderAndWrite()
     juce::WavAudioFormat wav;
     using Opts = juce::AudioFormatWriterOptions;
 
+    // 追加の出力（daw_cli のステム等）。アプリの⌘B/⌘Eは空なので何も開かない
+    extrasActive = request.extras.anyStem();
+    if (extrasActive && ! openExtraWriters())
+    {
+        closeExtraWriters();
+        deleteExtraFiles();
+        tempFloatFile.deleteFile();
+        return Status::failed;
+    }
+
     // ---- パス1: float32一時WAVへストリームレンダリング（＋ピーク計測）----
     auto st = Status::failed;
     {
@@ -167,6 +177,7 @@ BounceRenderer::Status BounceRenderer::renderAndWrite()
         const bool ok = renderPass (*writer);
         st = ok ? Status::success : (renderFailed ? Status::failed : Status::cancelled);
     } // writerを閉じてflush
+    closeExtraWriters(); // 追加の出力も閉じて flush（パス2の対象外＝縮めない）
 
     // ---- パス2: ピークに応じてスケールしつつ24bitへ変換 ----
     if (st == Status::success)
@@ -193,11 +204,23 @@ BounceRenderer::Status BounceRenderer::renderAndWrite()
         }
     }
 
+    // master の縮める前（パス1の float）を残す指定なら、消さずに移す（daw_cli の測定用）
+    if (st == Status::success && request.extras.masterFloat != juce::File())
+    {
+        request.extras.masterFloat.deleteFile();
+        if (! tempFloatFile.moveFileTo (request.extras.masterFloat))
+        {
+            result.errorMessage = jp (u8"書き出しファイルを作成できませんでした: ")
+                                  + request.extras.masterFloat.getFullPathName();
+            st = Status::failed;
+        }
+    }
     tempFloatFile.deleteFile();
 
     if (st != Status::success)
     {
         tempFinalFile.deleteFile();
+        deleteExtraFiles();
         return st;
     }
 
@@ -328,6 +351,7 @@ bool BounceRenderer::renderPass (juce::AudioFormatWriter& writer)
         for (size_t ti = 0; ti < request.tracks.size(); ++ti)
         {
             auto& track = request.tracks[ti];
+            beginTrackCapture (ti, mix, n); // 追加の出力: このトラックが mix へ足す分を差分で控える
 
             // トラックEQ・Comp（オーディオトラック。判定・適用はTrackFxChainに集約＝RTと同じ規則）。
             // RTのactive経路と同じ処理順:
@@ -435,6 +459,7 @@ bool BounceRenderer::renderPass (juce::AudioFormatWriter& writer)
                 scheduleBlockMidi (track, cursors[ti], pos, n, tps);
                 renderSynthInto (mix, busMix, track, n);
             }
+            endTrackCapture (ti, mix, n);
         }
 
         mixBusesAndMaster (mix, busMix, n, pos);
@@ -443,6 +468,8 @@ bool BounceRenderer::renderPass (juce::AudioFormatWriter& writer)
             runningPeak = juce::jmax (runningPeak, mix.getMagnitude (ch, 0, n));
 
         if (! writeMixDroppingHead (writer, mix, n))
+            return false;
+        if (! writeExtras (n, 1.0f, 1.0f))
             return false;
 
         progressValue.store (0.85f * (float) ((double) (pos + n - rangeStart) / (double) (rangeEnd - rangeStart)));
@@ -497,7 +524,10 @@ bool BounceRenderer::renderPass (juce::AudioFormatWriter& writer)
             for (size_t ti = 0; ti < request.tracks.size(); ++ti)
             {
                 auto& track = request.tracks[ti];
-
+                beginTrackCapture (ti, mix, renderBlockSize);
+                // 本体はラムダに包む（途中で抜ける経路があっても endTrackCapture を必ず通すため）
+                [&]
+                {
                 // オーディオトラックのリングアウト（入力は無音・フィルタ履歴が減衰しきるまで）。
                 // RT再生は範囲終了後もactive経路が回り続けるので、切ると書き出しだけ余韻が欠ける。
                 // テールに入る条件は TrackFx::producesTail（現在はEQのみ＝無音入力から出力を生む
@@ -541,13 +571,13 @@ bool BounceRenderer::renderPass (juce::AudioFormatWriter& writer)
                                                             renderBlockSize,
                                                             outGain * track.sends[b]);
                     }
-                    continue;
+                    return;
                 }
 
                 // サンプラーもテールを回す（範囲を跨ぐ追従ノートの余韻に必要。
-                // pluginだけを見て continue するとサンプラーがテールで一切鳴らない）
+                // pluginだけを見て抜けるとサンプラーがテールで一切鳴らない）
                 if (track.synth == nullptr || ! track.synth->hasRenderer())
-                    continue;
+                    return;
 
                 midiScratch.clear();
                 if (firstTailBlock)
@@ -558,6 +588,8 @@ bool BounceRenderer::renderPass (juce::AudioFormatWriter& writer)
                     cursors[ti].active.clear();
                 }
                 renderSynthInto (mix, busMix, track, renderBlockSize);
+                }();
+                endTrackCapture (ti, mix, renderBlockSize);
             }
             firstTailBlock = false;
 
@@ -587,6 +619,26 @@ bool BounceRenderer::renderPass (juce::AudioFormatWriter& writer)
 
             if (! writeMixDroppingHead (writer, mix, renderBlockSize))
                 return false;
+
+            // 追加の出力にも同じ「閉じるフェード」を掛ける。master は Limiter で L サンプル遅れて
+            // ファイルに乗るので、ファイル上で同じ位置に同じゲインが掛かるよう t + L で評価する
+            {
+                float g0 = 1.0f, g1 = 1.0f;
+                if (fadeCloseSamples > 0)
+                {
+                    const auto lag = (juce::int64) masterLimiter.lookaheadSamples();
+                    auto gainAt = [&] (juce::int64 t)
+                    {
+                        return (float) juce::jlimit (0.0, 1.0,
+                                                     (double) (maxTailSamples - t)
+                                                         / (double) fadeCloseSamples);
+                    };
+                    g0 = gainAt (tailRendered + lag);
+                    g1 = gainAt (tailRendered + lag + renderBlockSize);
+                }
+                if (! writeExtras (renderBlockSize, g0, g1))
+                    return false;
+            }
             tailRendered += renderBlockSize;
             progressValue.store (0.85f + 0.05f * (float) ((double) tailRendered / (double) maxTailSamples));
 
@@ -612,7 +664,7 @@ bool BounceRenderer::renderPass (juce::AudioFormatWriter& writer)
         mix.clear();
         for (auto& bus : busMix)
             bus.clear();
-        mixBusesAndMaster (mix, busMix, flushLen, flushPos);
+        mixBusesAndMaster (mix, busMix, flushLen, flushPos, /*captureExtras=*/ false);
         // 上限フェードでゼロまで畳んだ後は、flushもゼロを保証する（バスFXのリングに残った
         // エコーとLimiterのlookahead分が未フェードで復活してクリックになるのを防ぐ。
         // フェードの延長＝ゲイン0の続きなので、mixBusesAndMasterで状態だけ進めて出力は捨てる）
@@ -854,8 +906,9 @@ void BounceRenderer::Request::applySongFadeToRange()
 
 void BounceRenderer::mixBusesAndMaster (juce::AudioBuffer<float>& mix,
                                         std::vector<juce::AudioBuffer<float>>& busMix, int numSamples,
-                                        juce::int64 absPos)
+                                        juce::int64 absPos, bool captureExtras)
 {
+    const bool capture = captureExtras && extrasActive;
     for (int b = 0; b < numSendBuses; ++b)
     {
         // バスFXはMute/Gain 0 でも処理を止めない（RTと同じ契約: 状態凍結→解除時の
@@ -869,11 +922,28 @@ void BounceRenderer::mixBusesAndMaster (juce::AudioBuffer<float>& mix,
                                    busMix[(size_t) b].getWritePointer (1), numSamples,
                                    request.busReverb[b]);
 
-        if (request.busMute[b] || request.busGain[b] <= 0.0f)
+        const bool returnSilent = request.busMute[b] || request.busGain[b] <= 0.0f;
+        // 追加の出力: このバスの返し（mix へ足すのと同じ「バスFX後 × バスgain」）
+        if (capture && busReturnWriters[b].writer != nullptr)
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                if (returnSilent)
+                    busReturnWriters[b].block.clear (ch, 0, numSamples);
+                else
+                    busReturnWriters[b].block.copyFrom (ch, 0, busMix[(size_t) b].getReadPointer (ch),
+                                                        numSamples, request.busGain[b]);
+            }
+
+        if (returnSilent)
             continue;
         for (int ch = 0; ch < 2; ++ch)
             mix.addFrom (ch, 0, busMix[(size_t) b], ch, 0, numSamples, request.busGain[b]);
     }
+
+    // 追加の出力: Master に入る直前（全トラック＋全返し）
+    if (capture && preMasterWriter.writer != nullptr)
+        for (int ch = 0; ch < 2; ++ch)
+            preMasterWriter.block.copyFrom (ch, 0, mix, ch, 0, numSamples);
 
     // ---- Masterゲイン → Limiter → 曲末フェード（RTのprocessSegmentと同じ順序）----
     // フェードはLimiterの**後**（region-settings.md）。Limiter出力は入力よりLサンプル
@@ -894,6 +964,12 @@ void BounceRenderer::mixBusesAndMaster (juce::AudioBuffer<float>& mix,
 
     masterLimiter.process (mix.getWritePointer (0), mix.getWritePointer (1), numSamples,
                            request.sampleRate, request.limiter);
+
+    // daw_cli の測定用: このブロックの Limiter の潰し量を、書き出したファイル上の位置で記録する
+    //（出力は L サンプル遅れてファイルに乗る＝先頭を捨てる分だけ手前へずらす）
+    if (request.extras.recordLimiterBlocks)
+        result.limiterBlocks.push_back ({ absPos - request.startSample - (juce::int64) masterLimiter.lookaheadSamples(),
+                                          numSamples, masterLimiter.blockMaxGainReductionDb() });
 
     // 呼び出し側が +L 側の境界でブロックを切っているので、遅延後の位置で見た1ブロックは
     // 「フェード前」「区間内」「終端以後」のいずれかに完全に収まる（RTと同じ規則）
@@ -916,4 +992,123 @@ void BounceRenderer::mixBusesAndMaster (juce::AudioBuffer<float>& mix,
             mix.applyGainRamp (0, numSamples, g0, g1);
         }
     }
+}
+
+// ---- 追加の出力（daw_cli のステム等）----
+
+bool BounceRenderer::openExtraWriters()
+{
+    juce::WavAudioFormat wav;
+    using Opts = juce::AudioFormatWriterOptions;
+    auto open = [&] (const juce::File& file, ExtraWriter& out)
+    {
+        out = {};
+        if (file == juce::File())
+            return true;
+        file.deleteFile();
+        std::unique_ptr<juce::OutputStream> stream (file.createOutputStream());
+        auto writer = stream != nullptr
+                          ? wav.createWriterFor (stream, Opts {}.withSampleRate (request.sampleRate)
+                                                                .withNumChannels (2)
+                                                                .withBitsPerSample (32)) // 32bit = IEEE float（縮めない）
+                          : nullptr;
+        if (writer == nullptr)
+        {
+            result.errorMessage = jp (u8"書き出しファイルを作成できませんでした: ") + file.getFullPathName();
+            renderFailed = true;
+            return false;
+        }
+        out.writer = std::move (writer);
+        out.block.setSize (2, renderBlockSize);
+        out.block.clear();
+        return true;
+    };
+
+    trackDryWriters.clear();
+    trackDryWriters.resize (request.tracks.size());
+    for (size_t i = 0; i < request.tracks.size() && i < request.extras.trackDry.size(); ++i)
+        if (! open (request.extras.trackDry[i], trackDryWriters[i]))
+            return false;
+    for (int b = 0; b < numSendBuses; ++b)
+        if (! open (request.extras.busReturn[b], busReturnWriters[b]))
+            return false;
+    if (! open (request.extras.preMaster, preMasterWriter))
+        return false;
+    trackCaptureBefore.setSize (2, renderBlockSize);
+    return true;
+}
+
+void BounceRenderer::closeExtraWriters()
+{
+    for (auto& w : trackDryWriters)
+        w.writer.reset();
+    for (auto& w : busReturnWriters)
+        w.writer.reset();
+    preMasterWriter.writer.reset();
+}
+
+void BounceRenderer::deleteExtraFiles()
+{
+    for (const auto& f : request.extras.trackDry)
+        if (f != juce::File())
+            f.deleteFile();
+    for (const auto& f : request.extras.busReturn)
+        if (f != juce::File())
+            f.deleteFile();
+    if (request.extras.preMaster != juce::File())
+        request.extras.preMaster.deleteFile();
+    if (request.extras.masterFloat != juce::File())
+        request.extras.masterFloat.deleteFile();
+}
+
+void BounceRenderer::beginTrackCapture (size_t ti, const juce::AudioBuffer<float>& mix, int numSamples)
+{
+    if (! extrasActive || ti >= trackDryWriters.size() || trackDryWriters[ti].writer == nullptr)
+        return;
+    for (int ch = 0; ch < 2; ++ch)
+        trackCaptureBefore.copyFrom (ch, 0, mix, ch, 0, numSamples);
+}
+
+void BounceRenderer::endTrackCapture (size_t ti, const juce::AudioBuffer<float>& mix, int numSamples)
+{
+    if (! extrasActive || ti >= trackDryWriters.size() || trackDryWriters[ti].writer == nullptr)
+        return;
+    // 差分＝このトラックが mix へ足した分。master の計算経路には一切触れない（ビット一致を保つ）
+    auto& dst = trackDryWriters[ti].block;
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        dst.copyFrom (ch, 0, mix, ch, 0, numSamples);
+        dst.addFrom (ch, 0, trackCaptureBefore, ch, 0, numSamples, -1.0f);
+    }
+}
+
+bool BounceRenderer::writeExtras (int numSamples, float g0, float g1)
+{
+    if (! extrasActive)
+        return true;
+    auto write = [&] (ExtraWriter& w)
+    {
+        if (w.writer == nullptr)
+            return true;
+        if (g0 != 1.0f || g1 != 1.0f)
+            w.block.applyGainRamp (0, numSamples, g0, g1);
+        if (! w.writer->writeFromAudioSampleBuffer (w.block, 0, numSamples))
+        {
+            result.errorMessage = jp (u8"書き出しファイルへの書き込みに失敗しました（ディスク容量を確認してください）。");
+            renderFailed = true;
+            return false;
+        }
+        w.block.clear(); // 次のブロックで控えられなかった出力は無音になる（古い値を書き直さない）
+        return true;
+    };
+    for (auto& w : trackDryWriters)
+        if (! write (w))
+            return false;
+    for (auto& w : busReturnWriters)
+        if (! write (w))
+            return false;
+    if (! write (preMasterWriter))
+        return false;
+    result.extraSamplesWritten += numSamples;
+    return true;
 }

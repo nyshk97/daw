@@ -6,6 +6,7 @@
 
 #include "../audio/BiquadFilter.h"
 #include "MasterMeterStats.h"
+#include "TruePeakDetector.h"
 
 // ラウドネス計測の計算部品（ITU-R BS.1770-5 / EBU R128 準拠）。
 // plan: docs/plans/2026-08-16-1523-fx-batch2-meters-limiter.md
@@ -18,7 +19,8 @@
 //
 // **K-weightingフィルタの適用者は1箇所だけ**: RT経路は MasterMeterSource（オーディオ
 // スレッド）が適用し、ここは係数・エネルギー→LUFS変換・ゲーティング集計の部品を提供する。
-// ファイル一括計測（measureFile。バウンス完了時用）だけは自前でフィルタも回す
+// オフライン（ファイル・メモリ上のバッファ）の走査は OfflineScanner が回す（measureFile と
+// MixMeasure＝daw_cli の測定が共有）
 namespace Loudness
 {
 inline constexpr double subBlockSeconds = 0.1;   // リングの刻み（100ms）
@@ -81,6 +83,28 @@ private:
 
     float maxTruePeak = 0.0f;
     MasterMeterFeed current;
+};
+
+// オフライン（ファイル・メモリ上のバッファ）で K-weighting とトゥルーピークを走査する部品。
+// **K-weighting フィルタを回す実装はここ1箇所**（RT経路は MasterMeterSource）。measureFile と
+// MixMeasure（daw_cli の測定）が共有する。状態を持つので、先頭から順に process すること
+class OfflineScanner
+{
+public:
+    OfflineScanner (double sampleRate, int numChannels); // numChannels は 1 か 2
+
+    // buffer の [startSample, startSample + numSamples) を処理する。powersOut が nullptr でなければ、
+    // サンプルごとの「K-weighting 後の ch 合算の二乗」を powersOut[0 .. numSamples) に書く
+    void process (const juce::AudioBuffer<float>& buffer, int startSample, int numSamples, double* powersOut);
+
+    // 最大トゥルーピーク（線形）。遅延カーネル内の残りも出し切る（呼んだ後は process しない）
+    float finish();
+
+private:
+    int numChannels = 2;
+    Biquad shelf, highpass;
+    TruePeakDetector truePeak;
+    float maxTruePeak = 0.0f;
 };
 
 // バウンス完了時のファイル一括計測（BounceRendererワーカーから呼ぶ。メッセージスレッド禁止）。

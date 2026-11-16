@@ -29,6 +29,7 @@ sleep 6 && tail -5 ~/Library/Logs/daw/"$(ls -t ~/Library/Logs/daw | head -1)"  #
 ```
 
 - `--open <projectDir>`: 選択画面を迂回してプロジェクトを開く（ログ `project.open`）
+- `--bounce <path>`: 保存パネルを迂回して⌘B（曲全体の書き出し）を始める。移調・伸縮・ピッチ補正の再計算が済むまで待ってから書く（ログ`debug.bounce_wait waitedMs=`。起動から（`--bounce`が始まる前を含めて）失敗が1件でもあれば書かずに`debug.bounce_aborted`）。手順は「画面なしの書き出し・測定（daw_cli）の確認」
 - `--eq-editor`: FXパネル＋EQ詳細エディタを開く（ログ `fxdetail.open fx=EQ`）
 - `--comp-editor`: FXパネル＋Comp詳細エディタを開く（ログ `fxdetail.open fx=Comp`）
 - `--comp-demo`: 選択トラックにデモ設定のComp（-30dB/8:1/5ms/80ms・ON）を適用（GR表示・書き出し検証用）
@@ -564,6 +565,45 @@ osascript -e 'tell application "System Events" to tell process "LaLa-dev" to cli
   `osascript -e 'tell application "Finder" to duplicate file (POSIX file "/Users/.../out.wav") to folder (POSIX file "/tmp/dir") with replacing'`
 - 一時ファイル（出力先ディレクトリの `.<name>.wav.f32.tmp` / `.<name>.wav.tmp`）が完了・キャンセル後に残っていないこと
 - v17以降: `bounce.done` に `lufs=` / `tpDb=`（出来上がったファイルのIntegrated LUFS / トゥルーピーク）が載り、完了オーバーレイの2行目にも同じ値が出る
+
+## 画面なしの書き出し・測定（daw_cli）の確認
+
+使い方と出力の意味は [docs/cli.md](docs/cli.md)。テスト用プロジェクトはseederで作る（冪等。何度作っても同じバイト列）:
+
+```sh
+scripts/seed-cli-fixtures.sh   # ~/Music/daw/0-0-cli-full / 0-0-cli-solo / 0-0-cli-plain
+```
+
+- `full`: オーディオ（モノ・ステレオ・移調＋伸縮）・GM音源（ピアノ・固定ピッチのドラム）・サンプル音源・3バスへのセンド・EQ/Comp/Sat/Lo-fi・Limiterが潰す量・曲末フェード・マーカー4つ
+- `solo`: `full`のVoxだけsolo（GM音源を通らない＝アプリとビット一致する組み合わせ）・Padをmute
+- `plain`: `full`から移調・伸縮を外したもの（再計算が要らない）
+
+**CLIだけで回す確認**（アプリ不要・数秒）:
+
+```sh
+mise run cli -- render ~/Music/daw/0-0-cli-full --out /tmp/full.wav --stems /tmp/full-stems   # ステム9本
+mise run cli -- measure ~/Music/daw/0-0-cli-full --section hook2 > /tmp/m.json && python3 -m json.tool /tmp/m.json >/dev/null
+```
+
+- `hook2`（7〜8小節目）ではVox・Pad・Loopが鳴っていないので、その3本のステムは`lufs: null`
+- 範囲の切り出しの長さ: `--section hook2`も`--bars 2-3`も256000サンプル（90BPM・48kHzで2小節）。切り出しは曲全体の書き出しの該当区間とバイト一致する
+- 移調・伸縮が掛かっているか: `full`の`track-03-Loop.wav`は2.5秒鳴る（`plain`は2.0秒）
+
+**アプリの⌘Bと比べる確認**（dev版を起動する。前に`~/Library/CloudStorage/Dropbox/dotfiles/.claude/references/mac-app-verification.md`を読む）:
+
+```sh
+pkill -x LaLa-dev; open -g -n build/daw_artefacts/Debug/LaLa-dev.app --args --open ~/Music/daw/0-0-cli-solo --bounce /tmp/app-solo.wav
+# /tmp/app-solo.wav ができたら pkill -x LaLa-dev（書き出しは数秒）
+mise run cli -- render ~/Music/daw/0-0-cli-solo --out /tmp/cli-solo.wav
+cmp /tmp/app-solo.wav /tmp/cli-solo.wav && echo bit-identical
+```
+
+- **GM音源を通らないもの（`solo`）はバイト一致する**。GM音源を含むもの（`plain`・`full`）は一致しない（GOTCHAS.md「AUホスティング（DLSMusicDevice）」: 同じプロセス内のDLSどうしが影響し合う）。差は最大 -63〜-71dBFSで、`bounce.done`の`lufs=` / `tpDb=`と`measure`の`master.lufs` / `master.truePeakDb`が一致することを見る（`full`で -11.01 LUFS / -0.92 dBTP。2026-11-16）
+- アプリの`--bounce`が再計算を待ったかは`debug.bounce_wait waitedMs=`。8小節のfixtureは起動の900msのうちに再計算が終わるので0になる（待つ経路を通さない）。待つ経路を見たいときは、120秒のクリップを伸縮したプロジェクトを使う（7秒ほど待つ）
+- 書き出しの組み立てを触ったら、触る前のアプリで`plain`と`solo`を書き出して控え、触った後と`cmp`する（同じアプリどうしならGM音源を含んでもバイト一致する。`volume`を0.9→0.89に変えただけで一致しなくなる＝比較が差を検出できる）
+- ステムと返しの和がpreMasterと一致すること・追加の出力を書いてもmasterが1ビットも変わらないことはdaw_tests（`BounceRenderer extra outputs`）が見る
+
+**miniで初めてビルド・起動するとき**: ビルド後の署名（`codesign`）がキーチェーンの許可ダイアログで止まり、dev版は初回起動で「ダウンロード」フォルダへのアクセス許可で止まる。どちらも画面での操作が要る（Stationの会話ならdesktopの引き継ぎで頼む）。署名は「常に許可」にしておけば以後聞かれない。daw_testsとdaw_cliは署名しないので、この2つだけなら止まらない
 
 ## Master Limiter・マスターメーター（LUFS/相関/TP）の確認
 

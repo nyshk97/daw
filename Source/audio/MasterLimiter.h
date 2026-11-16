@@ -56,7 +56,8 @@ public:
     // 出力が入力から遅れるサンプル数（直近の snapTo / process のSR基準）
     int lookaheadSamples() const { return lookahead; }
 
-    // ---- UI向け（直近の process 1回分。バウンス側インスタンスでは読まない）----
+    // ---- 直近の process 1回分（UIのメーター用。BounceRenderer も extras.recordLimiterBlocks のとき
+    //      ブロックごとに読んで daw_cli の測定に渡す）----
     float blockMaxGainReductionDb() const { return blockMaxGr; } // 正の減衰量dB（クランプ分込み）
 
     // 現在の平滑化GR（正のdB）。テスト用
