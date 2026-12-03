@@ -1,0 +1,20 @@
+{
+ "note": "builtin=macOS内蔵（gs_instruments.dls・Roland 1997）/ gu=GeneralUser GS v2.0.3。どちらもDLSMusicDeviceで鳴らした",
+ "pairs": {
+  "1": {
+   "instrument": "エレピ",
+   "X": "gu",
+   "Y": "builtin"
+  },
+  "2": {
+   "instrument": "ヴィブラフォン",
+   "X": "gu",
+   "Y": "builtin"
+  },
+  "3": {
+   "instrument": "ナイロンギター",
+   "X": "gu",
+   "Y": "builtin"
+  }
+ }
+}
