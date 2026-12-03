@@ -611,3 +611,15 @@ design/ には「決めたこと」だけを置き、ここには「試したこ
   欠けの無い書き出し）と耳の両方で通った。上モノの鍵盤はKeyscapeで進める
 - 実験のプログラムは`tools/soundlab/`へ移した（scratchpadは会話が終わると消えるため）。
   保存した音色の状態は外付けSSDの`Spectrasonics/presets/`（リポジトリには入れない）
+
+### 追記（2026-12-03）: Omnisphere 2も入れて、画面なしで鳴らせた
+
+- インストールはKeyscapeと同じ流れ。置き場の画面は「STEAM folder found」と出て、Keyscapeと同じフォルダ（外付けSSD）にそのまま入った。
+  2つ合わせて131GiB・内蔵の空きは71GBのまま。インストーラーは外付けSSDの`Spectrasonics/download-omni`に残してある
+- 認証も同じ流れ（画面の「click here」でリンクをコピー → アカウントのフォームで応答コードを発行 → 画面に貼る）。
+  開き直して認証済みを確認: Omnisphere Software 2.8.7c arm・Soundsources v2.6.2c・Patches v2.8.3c。
+  **SATELLITESとしてKeyscapeの音とパッチも出ている**＝Omnisphereの中からKeyscapeの音を鳴らせる
+- 音源の種類の4文字: Omnisphere＝`Ambr` / `GOSW`、Keyscape＝`Kstn` / `GOSW`
+- 画面なしの書き出し: 既定のパッチ（シンセのみ）の状態を保存 → 読み戻して`--wait 15`で書き出し、和音14か所の欠け0
+- miniの画面の罠: 画面は会話ごとの取り合いで、ほかの会話が持ったまま止まっていると操作できない
+  （Stationのログの`desktop.lock` / `desktop.unlock`で、どの会話がいつから持っているかが分かる）

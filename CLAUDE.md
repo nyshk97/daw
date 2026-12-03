@@ -127,7 +127,8 @@
 - ダイナミックマイク: SHURE SM58SE
 - サンプラー: AKAI MPC（Macから見えるUSBオーディオ出力先になり、MPC側の機能で入力音を取り込める。オーディオファイルの直転送はUSB不可・microSD経由のみ）
 - ネットワークストリーマー: Bluesound NODE NANO（mk5 の OPTICAL IN にデジタル接続。アナログのライン入力は消費していない）
-- ソフト音源（プラグイン）: Spectrasonics Keyscape・Omnisphere 2（2023-03購入。2026-12-03時点でminiには未インストール）。
+- ソフト音源（プラグイン）: Spectrasonics Keyscape・Omnisphere 2（2023-03購入。2026-12-03にminiへ入れて認証済み。
+  音の本体は外付けSSDの`/Volumes/ExternalSSD/Spectrasonics/`。インストーラーも同じ場所に残してある＝再ダウンロードは1回きりなので消さない）。
   LaLaはプラグインを読まないので、外のプロセスで鳴らしてWAVにし、オーディオとして持ち込む
   （口の実験は `docs/labs/reference-beat.md` 2026-12-03）。**音源を買う提案の前に、この2つで足りないかを先に見る**
 - レコードプレイヤー: Audio-Technica AT-LP120XBT-USB（2026-08購入。フォノイコ内蔵＝LINE出力で mk5 のライン入力に直結。針は VM95E・交換針は VM95 系で入手容易）
