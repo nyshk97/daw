@@ -13,6 +13,7 @@ LaLaの外で鳴らしてWAVにし、オーディオのクリップとしてプ�
 |---|---|
 | `aurender.swift` | AudioUnit音源を**画面を開かずに**鳴らしてWAV（48kHz・24bit・ステレオ）へ書き出す |
 | `aushow.swift` | AudioUnit音源の**画面をウィンドウに出す**だけのホスト。認証と、音色を選んで状態を保存するのに使う |
+| `omni_patch.py` | Omnisphereのパッチを**画面を開かずに**探し（名前・説明文・属性）、保存した状態に差し込んで .aupreset にする。書いた音より1〜2オクターブ下で鳴るパッチが多いので、測って移調してから使う |
 | `realstrat_notes.py` | MusicLab RealStratの演奏の型（パターンのMIDI）と和音を、`aurender`用のnotes.jsonにする |
 | `guitar_strum.py` | ギターのストロークを打ち込みで作る。自分で書いた型（拍・下ろす/上げる/止める・強さ）を、Omnisphere向け（弦ごとの音に展開）とRealStrat向け（和音＋Stroke Map）の両方に出す |
 | `guitar_sparse.py` | まばらで柔らかいギターの弾き方（2音ずつ・単音・和音を1回置いて返す）をnotes.jsonにする。CBSの2曲の性格を借りたもの |
