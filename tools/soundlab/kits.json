@@ -1,0 +1,18 @@
+{
+ "_comment": "土台のキット（ドラムの単発3つ＋ベースの音色の組）。決めた経緯は docs/design/sound-palette.md「土台のキット」と docs/labs/drum-pattern.md 2026-12-03〜04。使う道具は sketch.py。単発のWAVは作り手の条件で再配布できないので samples_dir（外付けSSD）に置いたまま参照する。bass.transpose は書いた音に足す半音数（Omnisphereのベースは書いた音より1〜2オクターブ下で鳴るものが多い）",
+ "samples_dir": "/Volumes/ExternalSSD/samples/drums",
+ "balance_db": {"_comment": "キックを基準にした帯域RMSの差（CBSの4曲の中央値）", "snare": -2.05, "hat": -20.1},
+ "levels_lu": {"_comment": "ドラム全体を基準にした聴感の大きさの差（CBSの4曲。ベースは同じ、主な上モノは約4LU小さい）", "bass": 0.0, "upper": -4.0},
+ "kits": [
+  {"id": "boogie", "label": "キット1（MPC60のBoogie Classic＋Warm Simple Bass）",
+   "kick": "MPC60 From Mars/WAV/Kits/Boogie Classic/BD Rough MPC60 13.wav",
+   "snare": "MPC60 From Mars/WAV/Kits/Boogie Classic/Snare Smack MPC60 16.wav",
+   "hat": "MPC60 From Mars/WAV/Kits/Boogie Classic/CH Slap MPC60 15.wav",
+   "bass": {"id": "bass-warm-simple", "plugin": "omnisphere", "lib": "Omnisphere Library", "patch": "Warm Simple Bass", "transpose": 24}},
+  {"id": "tape606", "label": "キット2（GoldbabyのTape606＋Tom-Tom Bass）",
+   "kick": "Goldbaby Tape606/Tape606_SamplePack/606BD_01_Tape.wav",
+   "snare": "Goldbaby Tape606/Tape606_SamplePack/606SD_01_Tape.wav",
+   "hat": "Goldbaby Tape606/Tape606_SamplePack/606HH_01_Tape.wav",
+   "bass": {"id": "bass-kpro-tom-tom", "plugin": "omnisphere", "lib": "Hardware Library", "patch": "KPRO - Tom-Tom Bass", "transpose": 0}}
+ ]
+}

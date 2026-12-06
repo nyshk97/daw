@@ -268,6 +268,24 @@ tools/reference/.venv/bin/python tools/library/tests/test_recommend.py
 tools/reference/.venv/bin/python tools/library/tests/test_looproots.py
 '''
 
+[tasks.upper]
+description = '上モノの候補ループをKeyscape・Omnisphereで作ってループの棚に置く（miniで動かす。例: mise run upper -- gen --ref <リファレンス>）'
+usage = 'arg "<args>" var=#true help="gen --ref <リファレンスフォルダ> [--count 6] [--seed N] [--spec spec.json] [--dry-run] / check <目録のid>... / verify <置き場> / list"'
+run = '''
+#!/usr/bin/env bash
+eval "set -- $usage_args"
+exec tools/reference/.venv/bin/python tools/soundlab/upper_loops.py "$@"
+'''
+
+[tasks.sketch]
+description = 'ビートのたたき台（上モノ＋キットのドラム＋ベース）をLaLaのプロジェクトとして組む（miniで動かす。例: mise run sketch -- make --upper <棚のループ> --kit boogie --out <置き場>）'
+usage = 'arg "<args>" var=#true help="make --upper <棚のループ.wav>... --kit <キット>... --out <置き場> [--bars 8] / list"'
+run = '''
+#!/usr/bin/env bash
+eval "set -- $usage_args"
+exec tools/reference/.venv/bin/python tools/soundlab/sketch.py "$@"
+'''
+
 [tasks.build]
 description = 'dev版（Debug）をビルドする。初回はconfigure（JUCE取得・数分）も自動実行'
 run = '''

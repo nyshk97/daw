@@ -1,7 +1,7 @@
 // 他社製のAudioUnit音源を、画面を開かずに鳴らしてWAVへ書き出す実験。
 //   aurender list   <subtype> <manufacturer>
 //   aurender render <subtype> <manufacturer> <notes.json> <out.wav> [--preset N] [--load x.aupreset] [--save x.aupreset]
-//                   [--param 番地=値]... [--wait 秒] [--channel N] [--gain 倍率]
+//                   [--param 番地=値]... [--wait 秒] [--channel N] [--gain 倍率] [--float 1] [--tail 秒]
 // notes.json: [{"pitch":60,"start":0.0,"length":1.0,"velocity":80}, ...]（秒。"channel"を付けると、その音だけ別のMIDIチャンネルへ送る）
 import AVFoundation
 import AudioToolbox
@@ -43,6 +43,8 @@ var presetIndex: Int? = nil, loadPath: String? = nil, savePath: String? = nil
 var waitSec = 0.0, realtime = false, offlineFlag = false
 var channel: UInt8 = 0
 var outGain: Float = 1.0
+var floatOut = false
+var tailSec = 2.5
 var paramSets: [(AUParameterAddress, AUValue)] = []
 var i = 6
 while i + 1 < a.count {
@@ -52,6 +54,8 @@ while i + 1 < a.count {
     case "--save": savePath = a[i + 1]
     case "--channel": channel = UInt8(a[i + 1]) ?? 0       // MIDIチャンネル（0始まり）。Omnisphereは1つの状態に8パート持てて、パートごとにチャンネルが違う
     case "--gain": outGain = Float(a[i + 1]) ?? 1.0       // 書き出す前に掛ける倍率。音源の出力が1.0を超えると24bitへの変換で切れるため
+    case "--float": floatOut = a[i + 1] == "1"             // 32bit浮動小数点で書く（1.0を超えても切れない。音量は後で整える用）
+    case "--tail": tailSec = Double(a[i + 1]) ?? 2.5       // 最後の音を離してから書き続ける秒数（余韻の長いパッド用）
     case "--param":                                        // 音源のパラメータを「番地=値」で設定する（何度でも書ける）。番地は list で出る
         let kv = a[i + 1].split(separator: "=")
         guard kv.count == 2, let ad = UInt64(kv[0]), let v = Float(kv[1]) else { die("bad --param \(a[i + 1])", 2) }
@@ -89,9 +93,10 @@ if waitSec > 0 {
 var events: [(Double, Bool, UInt8, UInt8, UInt8)] = []
 for n in notes { let c = n.channel ?? channel; events.append((n.start, true, n.pitch, n.velocity, c)); events.append((n.start + n.length, false, n.pitch, 0, c)) }
 events.sort { $0.0 != $1.0 ? $0.0 < $1.0 : (!$0.1 && $1.1) }
-let total = AVAudioFramePosition(((events.last?.0 ?? 0) + 2.5) * sr)
+let total = AVAudioFramePosition(((events.last?.0 ?? 0) + tailSec) * sr)
 let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: sr, AVNumberOfChannelsKey: 2,
-                               AVLinearPCMBitDepthKey: 24, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false]
+                               AVLinearPCMBitDepthKey: floatOut ? 32 : 24, AVLinearPCMIsFloatKey: floatOut,
+                               AVLinearPCMIsBigEndianKey: false]
 var file: AVAudioFile? = try AVAudioFile(forWriting: URL(fileURLWithPath: outPath), settings: settings)
 let buf = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: chunk)!
 var idx = 0
