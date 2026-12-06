@@ -114,6 +114,26 @@ def test_variant_grouping() -> None:
     print("OK variant grouping")
 
 
+def test_generated_first() -> None:
+    # upper_loops.py が作った候補（LaLa Upper の棚）は、距離が遠くてもパックより先に、新しい順に並ぶ。
+    # 作った候補はこの曲のために作ったもので、距離（パックの中から雰囲気の近いものを探す物差し）で
+    # 沈めると、1ページ目にパックだけが並んで見えなくなる（2026-12-05に39本中12〜37位で実測）
+    gen_old = entry("loops/LaLa Upper/song/C#maj 80bpm song 01 rhodes-classic sway2.wav", centroid=3000.0)
+    gen_old["pack"] = "LaLa Upper"
+    gen_old["mtime_ns"] = 100
+    gen_new = entry("loops/LaLa Upper/song/C#maj 80bpm song 02 jazz-guitar down4.wav", centroid=3200.0)
+    gen_new["pack"] = "LaLa Upper"
+    gen_new["mtime_ns"] = 200
+    gen_far = entry("loops/LaLa Upper/other/Fmaj 80bpm other 01 celeste rise4.wav", root=5, mode="major")
+    gen_far["pack"] = "LaLa Upper"   # キーが圏外なら、作った候補でも出ない
+    entries = [entry("loops/P/close.wav", centroid=850.0), gen_old, gen_new, gen_far]
+    ranked = rank(entries, REF, feats(centroid=800.0))
+    assert [c["path"] for c in ranked] == [gen_new["path"], gen_old["path"], "loops/P/close.wav"], ranked
+    assert ranked[0]["generated"] and not ranked[2]["generated"]
+    assert ranked[0]["reason"].startswith("作った候補")
+    print("OK generated first")
+
+
 def test_rank_deterministic_tiebreak() -> None:
     ref_f = feats()
     entries = [entry("loops/P/b.wav"), entry("loops/P/a.wav")]  # 特徴量が完全に同じ
@@ -284,6 +304,7 @@ if __name__ == "__main__":
     test_tempo_relation()
     test_rank_ordering_and_filters()
     test_variant_grouping()
+    test_generated_first()
     test_rank_deterministic_tiebreak()
     test_reason_text_plain_words()
     test_rank_end_to_end_with_wavs()

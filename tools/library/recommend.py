@@ -11,6 +11,8 @@
 理由の文言は内部用語を使わない（明るさ・帯域の配分・音数・アタック感）。
 同曲のバリエーション（テイク番号・_LOFI 質感違い）は距離最小の1本に集約する（1曲1枠。
 group_size に隠れた本数が入る。詳細は VARIANT_SUFFIX_RE のコメント）。
+tools/soundlab/upper_loops.py が作った候補（GENERATED_PACK の棚）は、キーとBPMの条件を通ったものを
+距離に関係なく先に、新しい順に並べる（generated: true。理由は「作った候補」で始まる）。
 
 使い方: recommend.py <リファレンスフォルダ> [--library DIR] [--page 1] [--json]
                      [--include-contrast]（evaluate.py 用。通常は対照群を候補に出さない）
@@ -38,6 +40,10 @@ UPPER_STEMS = ("piano", "guitar", "other")  # 6分割の上モノ。合算して
 PAGE_SIZE = 5
 BPM_TOLERANCE = 0.10  # ±10%（比率で 0.90〜1.10。1/1.1=0.909 を下限にすると−10%ちょうどを弾く）
 KEY_TOLERANCE = 2     # 移調±2半音まで（それ以上は音色が変わりすぎる）
+# upper_loops.py が作った上モノの候補を置く棚（loops/<この名前>/<曲>/）。作った候補はその曲のために
+# 作ったものなので、距離（パックの中から雰囲気の近いものを探す物差し）で並べず先に出す。距離で並べると
+# 1ページ目がパックで埋まって見えなくなる（2026-12-05: C#メジャーのリファレンスで39本中12〜37位）
+GENERATED_PACK = "LaLa Upper"
 
 NOTE_TO_PC = {"C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3, "E": 4, "F": 5,
               "F#": 6, "Gb": 6, "G": 7, "G#": 8, "Ab": 8, "A": 9, "A#": 10, "Bb": 10, "B": 11}
@@ -232,7 +238,10 @@ def rank(entries: list[dict], ref_meta: dict, ref_features: dict,
         if semis is None or rel is None:
             continue
         score, parts = distance(e["features"], e["bpm"], ref_features, ref_meta["bpm"])
+        generated = e.get("pack") == GENERATED_PACK
+        reason = reason_text(parts, e["features"], e["bpm"], ref_features, ref_meta["bpm"])
         out.append({
+            "_generated_order": (0, -e.get("mtime_ns", 0)) if generated else (1, 0),
             "_group": variant_group_key(e["path"], e.get("pack"), e["bpm"], e["key_root"], e["key_mode"]),
             "path": e["path"],
             "bpm": e["bpm"],
@@ -243,14 +252,17 @@ def rank(entries: list[dict], ref_meta: dict, ref_features: dict,
             "tempo_relation": rel[0],
             "bpm_ratio": round(rel[1], 3),
             "score": score,
-            "reason": reason_text(parts, e["features"], e["bpm"], ref_features, ref_meta["bpm"]),
+            "reason": f"作った候補・{reason}" if generated else reason,
             "is_contrast": bool(e.get("is_contrast")),
+            "generated": generated,
         })
-    out.sort(key=lambda c: (c["score"], c["path"]))  # 同点はパスで決定的に
+    # 作った候補を先に（新しい順）、その後ろはパックを距離の近い順。同点はパスで決定的に
+    out.sort(key=lambda c: (c["_generated_order"], c["score"], c["path"]))
     # 同曲バリエーションは距離最小の1本に集約（1曲1枠）。group_size は隠れた同曲の総数
     picked: dict[tuple, dict] = {}
     deduped = []
     for c in out:
+        c.pop("_generated_order")
         group = c.pop("_group")
         if group in picked:
             picked[group]["group_size"] += 1

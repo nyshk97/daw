@@ -11,6 +11,7 @@
 ```
 ~/Music/daw/library → ~/Library/Mobile Documents/com~apple~CloudDocs/daw-library/
     ├── loops/<パック名>/       # ループ素材。ファイル名はリネームしない（Am_82bpm 等が主メタデータ）
+    ├── loops/LaLa Upper/<曲>/  # upper_loops.py が作った上モノの候補（.wav と、作り方の記録 .json）
     ├── oneshots/<パック名>/    # ワンショット。現状は置き場のみ（インデックス対象外）
     ├── _contrast/loops/…       # レコメンド検証用のジャンル外素材
     ├── _contrast/oneshots/…
@@ -50,6 +51,12 @@ venv は `tools/reference/.venv` を共用する（gacha と同じ方式）。
   リファレンスの上モノ合算（6分割 piano/guitar/other。`analysis/upper-features.json` にキャッシュ）
   と比べる。BPM フィルタは**±10%のみ**（倍/半分テンポ表記の許容は逆コピーの意味論が
   未定義になるため撤回 — 経緯は `recommend.py` の `tempo_relation` コメント）
+- **`tools/soundlab/upper_loops.py` が作った候補（`loops/LaLa Upper/`）は、キー/BPM の足切りを通ったものを
+  距離に関係なく先頭に、新しい順に並べる**（`generated: true`・理由は「作った候補」で始まる）。距離で並べると
+  1ページ目がパックで埋まり、作った候補が見えなかった（2026-12-05: C# メジャーのリファレンスで39本中12〜37位）
+- **`looproots.py` は、隣に `upper_loops.py` の記録（同じ名前の `.json`）があれば、音から読まずに記録の進行を返す**
+  （confidence はすべて1.0）。ルートを弾かないギターの2音・分散和音は音から読むとトニックに退化していた。
+  記録の小節数が `--bars` と違うときは使わない
 - ループ追従の使い方: `mise run lib:roots -- <loop.wav> --out roots.json` →
   `mise run gacha:bass -- <カード> --key ROOT:MODE --roots roots.json`
   （進行がループで固定され、振り直しで変わるのはリズムだけ）

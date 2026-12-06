@@ -33,6 +33,11 @@ LaLa はこれを project.json に永続化し、ベースガチャ（bass.py --
                      [--key ROOT:MODE] [--out FILE]
         bpm / bars / key は 引数 → ファイル名 →（keyのみ）音声推定 の順で解決する。
         --out 省略時は契約 JSON を stdout に出す。
+
+tools/soundlab/upper_loops.py が作ったループ（隣に同じ名前の .json の記録がある）は、音から読まずに
+記録の進行を返す（confidence はすべて1.0）。ルートを弾かない弾き方（ギターの3度と7度・分散和音）は
+音から読めずトニックに退化していたため（2026-12-05実測。鍵盤とパッドは8/8で読めていた）。
+記録の小節数が --bars と違うときは使わない（音から読む）。
 """
 import argparse
 import json
@@ -173,6 +178,44 @@ def extract(y, sr: int, bpm: float, bars: int, slots_per_bar: int,
     return validate_contract(contract)
 
 
+UPPER_LOOPS_TOOL = "tools/soundlab/upper_loops.py"
+
+
+def roots_from_record(loop: Path, bars: int | None, slots_per_bar: int, key_root: int, key_mode: str) -> dict | None:
+    """upper_loops.py の記録（loop と同じ名前の .json）から契約を作る。記録が無い・形が違う・小節数が
+    合わないときは None（音から読む経路へ）。各スロットの頭で鳴っているコードのルートを入れる"""
+    rec_path = loop.with_suffix(".json")
+    if not rec_path.is_file():
+        return None
+    try:
+        rec = json.loads(rec_path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(rec, dict) or rec.get("tool") != UPPER_LOOPS_TOOL:
+        return None
+    rec_bars, chords = rec.get("loop_bars"), rec.get("chords")
+    if not isinstance(rec_bars, int) or not isinstance(chords, list) or (bars is not None and bars != rec_bars):
+        return None
+    roots = []
+    for slot in range(rec_bars * slots_per_bar):
+        beat = slot * 4.0 / slots_per_bar
+        hit = [c for c in chords if c["beat"] <= beat < c["beat"] + c["beats"]]
+        if not hit:
+            return None
+        roots.append(int(hit[0]["root_pc"]) % 12)
+    return validate_contract({
+        "version": CONTRACT_VERSION,
+        "slots_per_bar": slots_per_bar,
+        "loop_bars": rec_bars,
+        "roots": roots,
+        "confidence": [1.0] * len(roots),
+        "degraded": False,
+        "key_root": key_root,
+        "key_mode": key_mode,
+        "source": loop.name,
+    })
+
+
 def parse_key_arg(s: str) -> tuple[int, str]:
     try:
         root_s, mode = s.split(":")
@@ -198,6 +241,13 @@ def main() -> None:
     import librosa  # 重い import はここから（--help を速く保つ）
 
     meta = parse_filename_meta(args.loop.stem)
+    if args.key is not None or meta["key_root"] is not None:
+        rk, rm = parse_key_arg(args.key) if args.key is not None else (meta["key_root"], meta["key_mode"])
+        recorded = roots_from_record(args.loop, args.bars, args.slots_per_bar, rk, rm)
+        if recorded is not None:
+            _emit(recorded, args)
+            return
+
     bpm = args.bpm if args.bpm is not None else meta["bpm"]
     if bpm is None:
         raise SystemExit("ERROR: BPM が引数にもファイル名にも無い（--bpm で指定する）")
@@ -218,11 +268,15 @@ def main() -> None:
 
     contract = extract(y, sr, bpm, bars, args.slots_per_bar, key_root, key_mode,
                        source=args.loop.name)
+    _emit(contract, args)
+
+
+def _emit(contract: dict, args) -> None:
     text = json.dumps(contract, ensure_ascii=False, indent=1) + "\n"
     if args.out:
         args.out.write_text(text)
         note = "（トニック連打に退化）" if contract["degraded"] else ""
-        print(f"{args.out}: {bars}小節×{args.slots_per_bar}スロット{note}")
+        print(f"{args.out}: {contract['loop_bars']}小節×{contract['slots_per_bar']}スロット{note}")
     else:
         print(text, end="")
 

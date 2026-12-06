@@ -169,6 +169,43 @@ def test_cli_bars_omitted() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_cli_uses_upper_loops_record() -> None:
+    """upper_loops.py が作ったループは、隣の記録（.json）の進行を正解として返す。
+    ルートを弾かない弾き方（ギターの3度と7度）は音から読めず、トニックに退化していた（2026-12-05実測）。
+    ここでは音を無音にして、音から読む経路では絶対に出ない進行が返ることを確かめる。
+    記録の小節数がLaLaの渡す --bars と違うときは記録を使わない（音から読む経路へ戻る）"""
+    import subprocess
+    import soundfile as sf
+    tmp = Path(tempfile.mkdtemp(prefix="lrrec-"))
+    try:
+        wav = tmp / "C#maj 82bpm song 01 jazz-guitar move4.wav"
+        sf.write(wav, np.zeros(int(4 * 240.0 / 82 * SR)), SR)
+        chords = [{"beat": 0.0, "beats": 2.0, "name": "D#m9", "root_pc": 3},
+                  {"beat": 2.0, "beats": 2.0, "name": "G#9sus", "root_pc": 8},
+                  {"beat": 4.0, "beats": 4.0, "name": "C#maj9", "root_pc": 1},
+                  {"beat": 8.0, "beats": 4.0, "name": "A#m9", "root_pc": 10},
+                  {"beat": 12.0, "beats": 4.0, "name": "F#maj9", "root_pc": 6}]
+        wav.with_suffix(".json").write_text(json.dumps(
+            {"tool": "tools/soundlab/upper_loops.py", "loop_bars": 4, "key": "C#maj", "chords": chords}))
+        out = tmp / "roots.json"
+        script = Path(__file__).resolve().parent.parent / "looproots.py"
+
+        def run(bars: int) -> dict:
+            subprocess.run([sys.executable, str(script), str(wav), "--bpm", "82", "--key", "C#:major",
+                            "--bars", str(bars), "--out", str(out)], capture_output=True, text=True, check=True)
+            return json.loads(out.read_text())
+
+        c = run(4)
+        assert c["roots"] == [3, 8, 1, 1, 10, 10, 6, 6], c
+        assert c["degraded"] is False and c["confidence"] == [1.0] * 8, c
+        validate_contract(c)
+        c8 = run(8)   # 小節数が合わない → 記録は使わず音から読む（無音なのでトニックに退化）
+        assert c8["degraded"] is True and set(c8["roots"]) == {1}, c8
+        print("OK cli uses upper_loops record")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_extract_progression()
     test_extract_slots_per_bar_2()
@@ -177,4 +214,5 @@ if __name__ == "__main__":
     test_validate()
     test_load_contract_roundtrip()
     test_cli_bars_omitted()
+    test_cli_uses_upper_loops_record()
     print("all tests passed")
