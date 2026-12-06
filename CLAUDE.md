@@ -63,6 +63,7 @@
 - **ミキサー・FX**: 音量・パン・ミュート/ソロ・センドバス（Reverb A/B・Delay）・トラックEQ/Comp・バス/MasterのFX（常在・バイパスなし）
 - **ボーカルのピッチ補正**（クリップ単位・非破壊・独立ウィンドウ。YIN 検出＋WORLD 再合成・自動スナップ＋ノート手直し・横移動は隣接吸収・解析はサイドカー世代保存）
 - **リファレンスビート**: 参照曲の分析（Python外部パイプライン・並列実行）・アプリ内レポート・ドラム/ベースガチャ・ループトラック・制約カード・アンカーカード
+- **ビートのたたき台づくり**（`mise run upper`で上モノの候補を、`mise run sketch`でキットのドラムとベースを付けたLaLaのプロジェクトを作る。miniでKeyscape・Omnisphereを画面なしで鳴らす。全部入りを聴いて1つ選び、パートを差し替える流れ＝[sound-palette.md](docs/design/sound-palette.md)「曲を作る流れ」）
 - **配布**: Release版のSparkle自動アップデート（`daw-releases`）
 - **画面なしの書き出し・測定**（`daw_cli`。AIがproject.jsonを書き換えて、書き出した音を測り直して確かめる用。ステム・セクション別の測定・リファレンスWAVの測定。[docs/cli.md](docs/cli.md)）
 - **外部変更の読み込み**（起動中のLaLaがproject.jsonの外部変更を検知して読み込み直し、undo 1件として積む＝⌘Z / ⇧⌘ZでAI案と元の版を聴き比べる。この1件だけミキサー値も往復する。未保存の手作業があれば保留。[docs/project-format.md](docs/project-format.md)「LaLaを開いたまま書き換えるとき」）

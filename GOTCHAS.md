@@ -703,6 +703,14 @@ macOSの消音は**出力デバイスごとに記憶される**。切替先が�
 - この環境変数群は analyze.py（オーケストレータ）が子プロセスに注入している。ステップを単体で手実行して時間を測るときも付けないと並走時と別の数字が出る
 - なお `taskpolicy -c utility` で非クリティカルステップを E コアに寄せる案は実測で効果なし（`mediaanalysisd` 等の外部負荷によるブレの方が大きい）。実行時間の計測時は `ps -Ao pcpu,comm -r | head` で外部負荷を先に確認する
 
+### BLAS の計算中に別スレッドから subprocess を起こすと、fork で止まる
+
+- スレッドAが numpy の行列演算（OpenBLAS の `sgemm`）をしている最中に、スレッドBが `subprocess.run` を呼ぶと、fork 前に走る
+  OpenBLAS の後片付け（`_pthread_atfork_prepare_handlers` → `blas_thread_shutdown_`）が計算スレッドの終わりを待ったまま戻らない。
+  CPU 100% のまま10分止まった（2026-12-05、`tools/soundlab/upper_loops.py` の初版。`sample <pid>` のスタックで特定）
+- 「外のプロセスを並べて起こす」と「librosa / numpy で測る」を同じ ThreadPool に入れない。プロセスを起こす段だけを並べ、
+  測る段は全部終わってから1本ずつ（またはプロセスで分ける）
+
 ### 子プロセスツリーの停止は killpg 一択（ppid 列挙は取りこぼす）
 
 - ppid をたどって子孫を kill する方式は、①失敗した親の子孫は親の死の時点で reparent 済みで列挙不能 ②TERM 無視の孫が親の死で reparent すると次の列挙から消える、の2パターンで漏れる（analyze.py の初版実装で実際に漏れた）。プロセスグループ所属は reparent で変わらないので、ステップを `Popen(process_group=0)` で自グループのリーダーにして `killpg` で止めるのが唯一確実

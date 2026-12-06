@@ -883,6 +883,18 @@ mise run gacha:bass <リファレンスフォルダ> -- --key F#:major --seed 20
 - 副作用チェック: 新規プロジェクトで ✓ → キャンセル → ウィンドウを閉じても保存確認が出ない（キャンセルだけで SR/dirty が残らない）
 - ツール・index の無いマシンでも Loops タブは開ける（「おすすめを出す」だけ無効・⚓ の解除は可能）
 
+### 作った上モノの候補（upper_loops.py）の確認
+
+- **作る側（miniで。音は聴かずに数字で）**: `mise run upper -- gen --ref ~/Music/daw/references/cbs-yes --seed 7 --library <作業用フォルダ>`
+  で本物の棚を汚さずに通せる（作業用フォルダに `loops/` を作っておく）。出力の「小節の推定」が書いた小節数と同じこと（違えば `← 要確認`）。
+  `mise run upper -- verify <置き場>` で、継ぎ目の飛びが曲中の差より十分小さい・構成音の割合の最小が0.5以上（外れると `← 要確認`）
+- **Loopsタブで先頭に出るか（CLIで）**: `mise run lib:recommend -- ~/Music/daw/references/cbs-yes --json --page-size 10` で、作った候補が
+  1〜N位・`"generated": true`・理由が「作った候補」で始まる
+- **採用時の進行**: `mise run lib:roots -- "<置き場>/<ファイル>.wav" --bpm 82 --key C#:major --bars 4` が、隣の `.json` の `chords` と同じルート列・
+  `degraded: false`・confidence がすべて1.0（ギターの2音は、記録が無いとトニックに退化する）
+- **アプリで（手元のMac・要ユーザー操作）**: `~/daw` を `git pull` → cbs-yes を分析済みのプロジェクトで Loops タブ →「おすすめを出す」→ 先頭6行が
+  `C#maj 82bpm cbs-yes 0N …`。✓ →「設定して採用」→ ⚓ のツールチップの進行のルート列が `.json` の `chords` と同じ → Bass を振ると `roots=anchor`
+
 ## 分析レポートの生成・閲覧の確認
 
 ### 閲覧（レポートウィンドウ）
